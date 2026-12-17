@@ -1,0 +1,1387 @@
+--- a/bambu_panel/Common/bambu_job_cover.c
++++ b/bambu_panel/Common/bambu_job_cover.c
+@@ -3,8 +3,10 @@
+ #include "bambu_cover_png.h"
+
+ #include "bambu_ftp.h"
+-#include "bambu_profile.h"
+-#include "bambu_service.h"
++#include "bambu_status.h"
++#include "ui_bambu.h"
++#include "bambu_cloud.h"
++#include <strings.h>
+
+ #include "esp_heap_caps.h"
+ #include "esp_log.h"
+@@ -26,15 +28,16 @@
+ typedef struct {
+     uint32_t gen;
+     int plate_idx;
+-    char gcode_file[96];
+-    char task_name[96];
++    char serial[sizeof(((bambu_lan_config_t *)0)->serial)];
++    bool cloud;
++    char gcode_file[BAMBU_JOB_NAME_CAP];
++    char task_name[BAMBU_JOB_NAME_CAP];
+     uint32_t owner_id;
+     bool cancelled;
+ } cover_req_t;
+
+ typedef struct cover_done {
+     uint32_t gen;
+-    char key[384];
+     uint8_t *png; /* decoded BGRA pixels, never compressed PNG in LVGL */
+     size_t len;
+     lv_image_dsc_t dsc;
+@@ -46,8 +49,8 @@
+     lv_obj_t *img;
+     lv_obj_t *lbl_ph;
+     cover_done_t *cover;
+-    char cover_key[384];
+-    char request_key[384];
++    char cover_key[2 * BAMBU_JOB_NAME_CAP + 64];
++    char request_key[2 * BAMBU_JOB_NAME_CAP + 64];
+     uint32_t retry_at;
+     uint32_t cover_gen;
+     uint32_t id;
+@@ -171,10 +174,11 @@
+         free(done);
+         return;
+     }
+-    snprintf(c->cover_key, sizeof(c->cover_key), "%s", done->key);
++    snprintf(c->cover_key, sizeof(c->cover_key), "%s", c->request_key);
+     cover_free_png(c);
+     c->cover = done;
+     cover_apply_scale(c, &done->dsc, done->dsc.header.w, done->dsc.header.h);
++    ESP_LOGI(TAG, "thumbnail displayed");
+ }
+
+ static void cover_push_one(char cands[][BAMBU_FTP_NAME_MAX], int *nc, const char *name)
+@@ -235,15 +239,16 @@
+     cover_req_t *req = arg;
+     cover_done_t *done = calloc(1, sizeof(*done));
+     uint8_t *buf = NULL;
+-    if (done && !cover_request_cancelled(req))
++    bambu_lan_config_t cfg;
++    if (done && req->cloud && !cover_request_cancelled(req))
++        done->png = bambu_cloud_job_cover(req->serial, req->task_name, req->plate_idx, &done->len);
++    bool media_ready = done && !done->png && !cover_request_cancelled(req) &&
++        ui_bambu_copy_media_config(req->cloud ? req->serial : NULL, &cfg) &&
++        (!req->serial[0] || !strcasecmp(req->serial, cfg.serial));
++    if (media_ready) {
+         buf = heap_caps_malloc(COVER_BUF_SZ, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    }
+     if (buf) {
+-        bambu_lan_config_t cfg;
+-        memset(&cfg, 0, sizeof(cfg));
+-        if (bambu_service_copy_lan_config(&cfg) != ESP_OK) {
+-            (void)bambu_profile_load(&cfg);
+-        }
+-
+         char cands[4][BAMBU_FTP_NAME_MAX];
+         int nc = 0;
+         cover_push_name(cands, &nc, req->task_name);
+@@ -267,6 +272,7 @@
+                 }
+                 memcpy(rel + pos, cands[i], sl);
+                 rel[pos + sl] = 0;
++                if (!bambu_ftp_is_printable_path(rel)) continue;
+                 size_t len = 0;
+                 if (bambu_ftp_fetch_cover_cancellable(&cfg, rel, req->plate_idx, buf,
+                                                        COVER_BUF_SZ, &len, &cancel) == ESP_OK &&
+@@ -285,7 +291,8 @@
+     free(buf);
+     if (done && done->png && !cover_request_cancelled(req)) {
+         bambu_cover_pixels_t pixels;
+-        int rc = bambu_cover_png_decode(done->png, done->len, 160, &pixels);
++        /* The largest cover widget is 96 px. Keep the video heap contiguous. */
++        int rc = bambu_cover_png_decode(done->png, done->len, 96, &pixels);
+         free(done->png);
+         done->png = NULL;
+         if (rc == 0) {
+@@ -308,10 +315,9 @@
+         done->owner_id = req->owner_id;
+         done->gen = req->gen;
+         done->request = req;
+-        snprintf(done->key, sizeof(done->key), "%s|%s|%d", req->task_name, req->gcode_file,
+-                 req->plate_idx);
+         if (!done->png) {
+-            ESP_LOGD(TAG, "cover miss plate=%d", req->plate_idx);
++            ESP_LOGW(TAG, "cover miss cloud=%d plate=%d name_bytes=%u media=%d",
++                     req->cloud, req->plate_idx, (unsigned)strlen(req->task_name), media_ready);
+         }
+         if (ui_post(cover_ui_done, done)) {
+             vTaskDelete(NULL);
+@@ -380,12 +386,12 @@
+
+ void bambu_job_cover_maybe_fetch(bambu_job_cover_t *c, bool job_active,
+                                  const char *task_name, const char *gcode_file,
+-                                 int plate_idx)
++                                 int plate_idx, const char *serial, bool cloud)
+ {
+     if (!c || !c->img) {
+         return;
+     }
+-    if (!job_active || !task_name || !task_name[0] || strcmp(task_name, "—") == 0) {
++    if (!job_active || (cloud && (!serial || !serial[0])) || !task_name || !task_name[0] || strcmp(task_name, "—") == 0) {
+         if (c->request_key[0]) {
+             bambu_job_cover_invalidate(c);
+             cover_free_png(c);
+@@ -394,8 +400,9 @@
+         return;
+     }
+     const char *gcode = gcode_file ? gcode_file : "";
+-    char key[384];
+-    snprintf(key, sizeof(key), "%s|%s|%d", task_name, gcode, plate_idx);
++    char key[sizeof(c->request_key)];
++    snprintf(key, sizeof(key), "%d|%s|%s|%s|%d", cloud, serial ? serial : "",
++             task_name, gcode, plate_idx);
+     uint32_t now = lv_tick_get();
+     if (strcmp(key, c->request_key) != 0) {
+         bambu_job_cover_invalidate(c); /* old job/plate result must not attach */
+@@ -413,6 +420,8 @@
+     req->owner_id = c->id;
+     req->gen = ++c->cover_gen;
+     req->plate_idx = plate_idx;
++    req->cloud = cloud;
++    if (serial) strlcpy(req->serial, serial, sizeof(req->serial));
+     snprintf(req->task_name, sizeof(req->task_name), "%s", task_name);
+     snprintf(req->gcode_file, sizeof(req->gcode_file), "%s", gcode);
+     taskENTER_CRITICAL();
+--- a/bambu_panel/Common/bambu_job_cover.h
++++ b/bambu_panel/Common/bambu_job_cover.h
+@@ -31,7 +31,7 @@
+
+ void bambu_job_cover_maybe_fetch(bambu_job_cover_t *c, bool job_active,
+                                  const char *task_name, const char *gcode_file,
+-                                 int plate_idx);
++                                 int plate_idx, const char *serial, bool cloud);
+
+ #ifdef __cplusplus
+ }
+--- a/bambu_panel/Common/bambu_preview.c
++++ b/bambu_panel/Common/bambu_preview.c
+@@ -46,6 +46,16 @@
+ {
+     if (preview.image == lv_event_get_target(e) && preview.descriptor.data &&
+         submitted != drawn_sequence) {
++        static int32_t prev_w, prev_h, prev_scale;
++        lv_obj_t *image = preview.image;
++        int32_t w = lv_obj_get_width(image), h = lv_obj_get_height(image);
++        int32_t scale = lv_image_get_scale(image);
++        if (w != prev_w || h != prev_h || scale != prev_scale) {
++            printf("[R9] viewport=%dx%d frame=%ux%u scale=%d/256\n",
++                   (int)w, (int)h, (unsigned)preview.descriptor.header.w,
++                   (unsigned)preview.descriptor.header.h, (int)scale);
++            prev_w = w; prev_h = h; prev_scale = scale;
++        }
+         drawn_sequence=submitted;
+         drawn++;
+     }
+@@ -308,7 +318,13 @@
+     uint8_t *rgb = snapshot;
+     uint32_t width = RGB_W, height = RGB_H;
+     preview.out_of_memory = false;
+-    if (reader != panel_read_rgb) {
++    if (reader == panel_read_rgb) {
++        const panel_rgb_t *frame = (const panel_rgb_t *)snapshot;
++        width = frame->width;
++        height = frame->height;
++        if (!width || !height || width > RGB_W || height > RGB_H) return;
++        rgb = (uint8_t *)frame->pixels;
++    } else {
+         if (!decoder_ready) {
+             if (app_jpeg_dec_init() != ESP_OK) return;
+             decoder_ready = true;
+@@ -316,7 +332,7 @@
+         rgb = NULL;
+         width = height = 0;
+         uint32_t start=lv_tick_get();
+-        esp_err_t result = app_jpeg_dec_process_to(snapshot, length, 480, 270, &rgb,
++        esp_err_t result = app_jpeg_dec_process_to(snapshot, length, reader ? 480 : 320, reader ? 270 : 180, &rgb,
+                                                   &width, &height);
+         last_decode_ms=lv_tick_elaps(start);
+         preview.out_of_memory = result == ESP_ERR_NO_MEM;
+--- a/bambu_panel/Common/ui_bambu.c
++++ b/bambu_panel/Common/ui_bambu.c
+@@ -42,7 +42,7 @@
+            !strcasecmp(serial, snap->serial);
+ }
+
+-static bool selected_matches(const char *serial)
++bool selected_matches(const char *serial)
+ {
+     bambu_cloud_view_t cloud;
+     bambu_cloud_device_t selected;
+--- a/bambu_panel/Common/ui_bambu.h
++++ b/bambu_panel/Common/ui_bambu.h
+@@ -33,6 +33,7 @@
+ void ui_bambu_retry_media(void);
+ /* Checks the current synchronized LAN device against an explicitly selected serial. */
+ bool ui_bambu_lan_matches(const char *serial, const bambu_svc_snapshot_t *snap);
++bool selected_matches(const char *serial);
+ bool ui_bambu_copy_media_config(const char *cloud_serial, bambu_lan_config_t *out);
+
+ void ui_bambu_update_label(lv_obj_t *label, const char *text);
+--- a/bambu_panel/Common/ui_theme.c
++++ b/bambu_panel/Common/ui_theme.c
+@@ -133,97 +133,9 @@
+     return new_size > 0 ? lv_realloc(block, (size_t)new_size) : NULL;
+ }
+
+-/* The uncompressed TTF lives inside the active NOR RTOS image. Read it
+- * through LVGL's small file cache. Lend its RAM copy to the camera only
+- * after comparing every byte against the active, bounded TOC entry. */
+-#ifdef KSDIY_HOST_PREVIEW
+-/* The host embeds a font and has neither NOR partitions nor a DMA pool. */
++/* SDK v1.2 provides a memory-backed font without the NOR scratch reserve. */
+ #define BB_FONT_FILE "T:/bambu.ttf"
+ static bool bb_nor_font(uint32_t bytes) { (void)bytes; return false; }
+-void *bb_font_scratch(void) { return NULL; }
+-#else
+-#include <blkpart.h>
+-#include <env.h>
+-#include "hal_cache.h"
+-extern ssize_t blkpart_read(struct part *,uint32_t,uint32_t,void *);
+-extern const uint8_t __text_start__[];
+-extern const uint8_t ksdiy_ui_ttf_reserve_end[];
+-#include "ksdiy_ui_font.h"
+-static struct part *font_slot;
+-static uint32_t font_offset;
+-#define BB_FONT_FILE "T:/bambu.ttf"
+-void *bb_font_scratch(void)
+-{
+-    return font_slot ? (void *)ksdiy_ui_ttf_start : NULL;
+-}
+-static void *bb_open(lv_fs_drv_t *drv,const char *path,lv_fs_mode_t mode)
+-{
+-    (void)drv;
+-    if(mode!=LV_FS_MODE_RD || strcmp(path,"/bambu.ttf")) return NULL;
+-    return lv_malloc_zeroed(sizeof(uint32_t));
+-}
+-static lv_fs_res_t bb_close(lv_fs_drv_t *drv,void *f)
+-{
+-    (void)drv;lv_free(f);return LV_FS_RES_OK;
+-}
+-static lv_fs_res_t bb_read(lv_fs_drv_t *drv,void *f,void *buf,uint32_t n,uint32_t *got)
+-{
+-    (void)drv;
+-    uint32_t *pos=f,left=ksdiy_ui_ttf_raw_size-*pos;
+-    *got=0;
+-    if(n>left)n=left;
+-    if(n && blkpart_read(font_slot,font_offset+*pos,n,buf)!=(ssize_t)n)return LV_FS_RES_FS_ERR;
+-    *got=n;*pos+=n;return LV_FS_RES_OK;
+-}
+-static lv_fs_res_t bb_seek(lv_fs_drv_t *drv,void *f,uint32_t pos,lv_fs_whence_t how)
+-{
+-    (void)drv;
+-    uint32_t base=how==LV_FS_SEEK_SET?0:how==LV_FS_SEEK_CUR?*(uint32_t*)f:ksdiy_ui_ttf_raw_size;
+-    if(base+pos>ksdiy_ui_ttf_raw_size)return LV_FS_RES_INV_PARAM;
+-    *(uint32_t*)f=base+pos;return LV_FS_RES_OK;
+-}
+-static lv_fs_res_t bb_tell(lv_fs_drv_t *drv,void *f,uint32_t *pos)
+-{
+-    (void)drv;*pos=*(uint32_t*)f;return LV_FS_RES_OK;
+-}
+-static bool bb_nor_font(uint32_t bytes)
+-{
+-    const uint32_t reserve=(uint32_t)(ksdiy_ui_ttf_reserve_end-ksdiy_ui_ttf_start);
+-    if(reserve<KSDIY_BAMBU_FONT_RESERVE || ((uintptr_t)ksdiy_ui_ttf_start&4095))return false;
+-    struct part *b=get_part_by_name("bootB"),*part=get_part_by_name("bootA");
+-    if(b && b->bytes){
+-        if(fw_env_open())return false;
+-        const char *slot=fw_getenv("boot_partition");
+-        if(slot && !strcmp(slot,"bootB"))part=b;
+-        else if(!slot || strcmp(slot,"bootA"))part=NULL;
+-        fw_env_close();
+-    }
+-    uint32_t item[18];
+-    if(!part || blkpart_read(part,432,sizeof(item),item)!=sizeof(item) || memcmp(item,"rtos",5))return false;
+-    uint32_t rel=(uintptr_t)ksdiy_ui_ttf_start-(uintptr_t)__text_start__;
+-    if(item[16]>part->bytes || item[17]>part->bytes-item[16] || rel>item[17] || bytes>item[17]-rel)return false;
+-    uint32_t offset=item[16]+rel;
+-    uint8_t *check=lv_malloc(8192);
+-    if(!check)return false;
+-    bool valid=true;
+-    for(uint32_t i=0;i<bytes;i+=8192){
+-        uint32_t n=bytes-i<8192?bytes-i:8192;
+-        if(blkpart_read(part,offset+i,n,check)!=(ssize_t)n || memcmp(check,ksdiy_ui_ttf_start+i,n)){valid=false;break;}
+-    }
+-    lv_free(check);
+-    if(!valid)return false;
+-    static lv_fs_drv_t driver;
+-    lv_fs_drv_init(&driver);driver.letter='T';driver.cache_size=2048;
+-    driver.open_cb=bb_open;driver.close_cb=bb_close;driver.read_cb=bb_read;
+-    driver.seek_cb=bb_seek;driver.tell_cb=bb_tell;
+-    lv_fs_drv_register(&driver);
+-    hal_dcache_clean_invalidate((unsigned long)ksdiy_ui_ttf_start,reserve);
+-    font_offset=offset; font_slot=part;
+-    printf("[X2D] verified NOR font %u bytes\n",bytes);
+-    return true;
+-}
+-
+-#endif
+
+ static bool font_buffer_init(void)
+ {
+@@ -326,37 +238,37 @@
+ const lv_font_t *ui_theme_acquire_font_px(int px) { (void)px; return NULL; }
+ #endif
+
+-/* FreeType 不可用时回退到 BSP 的 24 和 20px 点阵中文。 */
++LV_FONT_DECLARE(bambu_settings_font_20);
+ static void theme_init_fallback(void)
+ {
+     ui_font_num = lv_font_montserrat_48;
+     ui_font_num_sm = lv_font_montserrat_28;
+
+-    ui_font_display = myFont_24;
++    ui_font_display = bambu_settings_font_20;
+     ui_font_display.fallback = ui_symbol_font(48);
+
+
+-    ui_font_title = myFont_24;
++    ui_font_title = bambu_settings_font_20;
+     ui_font_title.fallback = ui_symbol_font(26);
+
+
+-    ui_font_list = myFont_24;
++    ui_font_list = bambu_settings_font_20;
+     ui_font_list.fallback = ui_symbol_font(22);
+
+
+-    ui_font_body = myFont_20;
++    ui_font_body = bambu_settings_font_20;
+     ui_font_body.fallback = ui_symbol_font(20);
+
+
+-    ui_font_sub = myFont_20;
++    ui_font_sub = bambu_settings_font_20;
+     ui_font_sub.fallback = ui_symbol_font(18);
+
+
+-    ui_font_caption = myFont_20;   /* 原用 myFont_14，为省 flash 合并到 20px */
++    ui_font_caption = bambu_settings_font_20;   /* 原用 myFont_14，为省 flash 合并到 20px */
+     ui_font_caption.fallback = ui_symbol_font(16);
+
+
+-    ESP_LOGI(TAG, "theme fallback ready (myFont_24/20/14 + montserrat fallback)");
++    ESP_LOGI(TAG, "theme fallback ready (settings bitmap + montserrat fallback)");
+ }
+
+ static void fonts_init_native(void)
+--- a/bambu_panel/Model/bambu_history.c
++++ b/bambu_panel/Model/bambu_history.c
+@@ -11,6 +11,7 @@
+ static uint32_t revision;
+ static bool tracking,dirty;
+ static bambu_history_entry_t current;
++static char current_task[BAMBU_JOB_NAME_CAP];
+ static char current_serial[sizeof(((bambu_svc_snapshot_t *)0)->serial)];
+ void bambu_history_init(void)
+ {
+@@ -37,12 +38,17 @@
+         const bambu_status_t *p=&s->printer;
+         bool active=p->state==BAMBU_PRINT_RUNNING||p->state==BAMBU_PRINT_PREPARE||p->state==BAMBU_PRINT_PAUSED;
+         if(active&&p->task_name[0]){
+-            if(!tracking||strcmp(current.name,p->task_name)){
+-                memset(&current,0,sizeof(current));snprintf(current.name,sizeof(current.name),"%s",p->task_name);current.started=now;tracking=true;
++            if(!tracking||strcmp(current_task,p->task_name)){
++                memset(&current, 0, sizeof(current));
++                strlcpy(current_task, p->task_name, sizeof(current_task));
++                /* Keep the existing on-disk history layout. */
++                strlcpy(current.name, current_task, sizeof(current.name));
++                current.started = now;
++                tracking = true;
+             }
+             current.progress=p->progress_percent<0?0:p->progress_percent>100?100:p->progress_percent;
+         }else if(tracking&&(p->state==BAMBU_PRINT_FINISHED||p->state==BAMBU_PRINT_FAILED||p->state==BAMBU_PRINT_IDLE)){
+-            if(p->task_name[0]&&strcmp(current.name,p->task_name)){
++            if(p->task_name[0]&&strcmp(current_task,p->task_name)){
+                 tracking=false;
+                 xSemaphoreGive(lock);
+                 return;
+--- a/bambu_panel/Pages/Home/Home.c
++++ b/bambu_panel/Pages/Home/Home.c
+@@ -117,6 +117,7 @@
+     lv_obj_center(v->img_photo);
+     lv_obj_clear_flag(v->img_photo, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_flag(v->lbl_photo_ph, LV_OBJ_FLAG_HIDDEN);
++    printf("[R9] photo displayed model=%d %ux%u\n", (int)model, (unsigned)pixels.width, (unsigned)pixels.height);
+ }
+
+ static void home_set_label(lv_obj_t *label, const char *text, const char *shown)
+@@ -314,11 +315,11 @@
+             lv_label_set_text(lv_obj_get_child(v->btn_pause_job, 0), tr(model.can_resume ? "继续" : "暂停"));
+     }
+
+-    const bool cover_active = model.job_active && !model.cloud && !model.remote &&
++    const bool cover_active = model.job_active && !model.remote && model.serial[0] &&
+                               model.file_text[0] && strcmp(model.file_text, "--") != 0;
+     if (s_home.job_cover && v->img_job_cover && (cover_active || s_home.cover_active || !shown)) {
+         bambu_job_cover_maybe_fetch(s_home.job_cover, cover_active, model.file_text,
+-                                    model.gcode_file, model.plate_idx);
++                                    model.gcode_file, model.plate_idx, model.serial, model.cloud);
+     }
+     s_home.cover_active = cover_active;
+     s_home.shown = model;
+@@ -336,7 +337,7 @@
+         if (s_home.shown_valid && s_home.shown.serial[0] && !s_home.shown.remote)
+             single_cloud = s_home.shown.cloud;
+         if (s_home.cover_active) {
+-            bambu_job_cover_maybe_fetch(s_home.job_cover, false, "", "", 0);
++            bambu_job_cover_maybe_fetch(s_home.job_cover, false, "", "", 0, NULL, false);
+             s_home.cover_active = false;
+         }
+         if (!s_home.fleet.root) {
+@@ -367,6 +368,12 @@
+     show_mode(false);
+     home_refresh();
+     home_update_camera();
++}
++
++void home_show_selected_cloud(void)
++{
++    if (pm_page_is_top(&page_home) && s_home.root && !s_home.requested_serial[0])
++        open_single(true);
+ }
+
+ void home_prefer_lan(void)
+@@ -438,18 +445,7 @@
+         return;
+     }
+
+-    /* The overview hides the detail subtree. A live P2S can keep its one
+-     * authenticated socket, without presenting frames or opening a new stream.
+-     * Recheck ownership while visible. Pause/destroy/standby still detach it. */
+-    lv_obj_t *image = s_home.view.img_camera;
+-    if (bambu_preview_holds_p2s(image)) {
+-        bambu_lan_config_t current = {0};
+-        if (s_home.requested_serial[0] || !home_camera_config(&s_home.shown, &current) ||
+-            !bambu_preview_matches(image, &current))
+-            bambu_preview_close(image);
+-    } else {
+-        bambu_preview_close(image);
+-    }
++    bambu_preview_close(s_home.view.img_camera);
+     if (s_home.requested_serial[0]) {
+         if (fleet_snapshot.selected < fleet_snapshot.count &&
+             !strcmp(s_home.requested_serial,
+@@ -469,7 +465,7 @@
+
+ void home_ui_refresh(void)
+ {
+-    if (s_home.fleet_visible || !s_home.view.root || !lv_obj_is_valid(s_home.view.root)) {
++    if (!pm_page_is_top(&page_home) || s_home.fleet_visible || !s_home.view.root || !lv_obj_is_valid(s_home.view.root)) {
+         return;
+     }
+     home_refresh();
+@@ -628,6 +624,8 @@
+     if (s_home.timer) {
+         lv_timer_pause(s_home.timer);
+     }
++    home_drop_photo(&s_home.view);
++    s_home.photo_model = BAMBU_MODEL_COUNT;
+     bambu_job_cover_cancel(s_home.job_cover);
+     bambu_preview_close(s_home.view.img_camera);
+ }
+--- a/bambu_panel/Pages/Home/Home.h
++++ b/bambu_panel/Pages/Home/Home.h
+@@ -22,6 +22,7 @@
+ void home_ui_refresh(void);
+
+ void home_open_fleet(void);
++void home_show_selected_cloud(void);
+ void home_set_overview(bool overview);
+ void home_prefer_lan(void);
+
+--- a/bambu_panel/Pages/Home/HomeModel.h
++++ b/bambu_panel/Pages/Home/HomeModel.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "bambu_status.h"
+
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -33,8 +34,8 @@
+     char idle_sub[32];
+     char cloud_line[80];
+     char state_text[96];
+-    char file_text[96];
+-    char gcode_file[96];
++    char file_text[BAMBU_JOB_NAME_CAP];
++    char gcode_file[BAMBU_JOB_NAME_CAP];
+     int plate_idx;
+     bool job_active;
+     char progress_text[16];
+--- a/bambu_panel/Pages/Job/Job.c
++++ b/bambu_panel/Pages/Job/Job.c
+@@ -33,11 +33,18 @@
+     lv_timer_t *timer;
+     char camera_message[96];
+     bool direct_only;
++    uint32_t opened_at;
+
+     bambu_job_cover_t *job_cover;
+ } job_presenter_t;
+
+ static job_presenter_t s_job;
++
++/* USB diagnostic for this visit only. Resume restores normal routing. */
++void job_camera_direct(void)
++{
++    s_job.direct_only = true;
++}
+ extern void r7_preview_draw(lv_event_t *);
+ extern void r7_preview_resume(void);
+ extern bool r7_touch_busy(void);
+@@ -66,7 +73,7 @@
+     bool configure = false;
+     /* Only route the preview. All commands stay bound to the cloud selection. */
+     int target = -1;
+-    if (!s_job.direct_only && serial && *serial && ui_bambu_selected_matches(serial)) {
++    if (!s_job.direct_only && serial && *serial && selected_matches(serial)) {
+         target = bambuddy_camera_match(serial);
+         if (target >= 0 && bambu_preview_stalled(s_job.view.img_cam,target) &&
+             !ui_bambu_media_is_resolving() && ui_bambu_copy_media_config(serial,&cfg)) {
+@@ -83,6 +90,10 @@
+         bool visible = bambu_preview_update(s_job.view.img_cam, &state, message, message_size);
+         if (visible && !message[0]) strlcpy(message, "远程画面", message_size);   /* the title names Bambuddy */
+         interval = visible ? 45 : 90;
++    } else if (!s_job.direct_only && serial && *serial &&
++               lv_tick_elaps(s_job.opened_at) < 25000 && bambuddy_camera_connecting()) {
++        strlcpy(message, "正在连接 Bambuddy…", message_size);
++        interval = 240;
+     } else if (ui_bambu_media_is_resolving()) {
+         bambu_preview_close(s_job.view.img_cam);
+         strlcpy(message, "正在查找打印机…", message_size);
+@@ -92,6 +103,13 @@
+         bambu_preview_open(s_job.view.img_cam, &cfg);
+         bool visible = bambu_preview_update(s_job.view.img_cam, &state, message, message_size);
+         configure = state == BAMBU_CAM_ERROR;
++        /* An active RTSP worker suspends Bambuddy polling. Release a
++         * failed session so the saved server can reconnect between tries. */
++        if (configure && !s_job.direct_only && serial && *serial &&
++            bambuddy_camera_connecting()) {
++            bambu_preview_close(s_job.view.img_cam);
++            s_job.opened_at = lv_tick_get();
++        }
+         if (visible) interval = 45;
+         else if (state == BAMBU_CAM_CONNECTING || state == BAMBU_CAM_STREAMING) interval = 120;
+     } else {
+@@ -152,8 +170,9 @@
+     if (v->btn_light && m.can_control)
+         ui_bambu_action_btn_set_active(v->btn_light, m.chamber_light_on);
+
+-    bambu_job_cover_maybe_fetch(s_job.job_cover, m.job_active && !m.remote && !ui_bambu_media_cloud_serial(),
+-                                m.file_name, m.gcode_file, m.plate_idx);
++    bambu_job_cover_maybe_fetch(s_job.job_cover, m.job_active && !m.remote,
++                                m.file_name, m.gcode_file, m.plate_idx,
++                                ui_bambu_media_cloud_serial(), ui_bambu_media_cloud_serial() != NULL);
+ }
+
+ void job_ui_refresh(void)
+@@ -278,6 +297,12 @@
+         return;
+     }
+     job_set_fullscreen(!s_job.view.fullscreen);
++}
++
++void job_camera_toggle_fullscreen(void)
++{
++    if (s_job.view.img_cam && s_job.timer && !lv_timer_get_paused(s_job.timer))
++        on_fullscreen(NULL);
+ }
+
+ static bool job_on_back(void *user_data)
+@@ -322,6 +347,7 @@
+
+ static void job_destroy(void *user_data)
+ {
++    if (s_job.view.fullscreen) job_set_fullscreen(false);
+     (void)user_data;
+     bambu_scroll_pause(s_job.view.root);
+     if (s_job.timer) {
+@@ -351,6 +377,7 @@
+     (void)user_data;
+     if (!ui_screen_is_landscape()) bambu_scroll_resume(s_job.view.root);
+     if (s_job.timer) {
++        s_job.opened_at = lv_tick_get();
+         s_job.direct_only = false;
+         r7_preview_resume();
+         lv_timer_resume(s_job.timer);
+--- a/bambu_panel/Pages/Job/JobModel.h
++++ b/bambu_panel/Pages/Job/JobModel.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "bambu_status.h"
+
+ #include <stdbool.h>
+ #include <stdint.h>
+@@ -7,7 +8,7 @@
+     char state_text[96];
+     char mode_text[64];
+     char file_caption[64];
+-    char file_name[96];
++    char file_name[BAMBU_JOB_NAME_CAP];
+     char elapsed_text[16];
+     char remaining_text[16];
+     char nozzle_text[32];
+@@ -31,7 +32,7 @@
+     bool remote;          /* status and controls through Bambuddy (LAN unreachable) */
+
+     /* 模型封面拉取线索（断连分支恒为零） */
+-    char gcode_file[96];  /* gcode_file 原文（X1 为 /data/… ramdisk，仅作回退候选） */
++    char gcode_file[BAMBU_JOB_NAME_CAP];  /* gcode_file 原文（X1 为 /data/… ramdisk，仅作回退候选） */
+     int plate_idx;        /* 0 未知，否则 1..N */
+ } JobModel_t;
+
+--- a/bambu_panel/Pages/Job/JobView.c
++++ b/bambu_panel/Pages/Job/JobView.c
+@@ -91,12 +91,12 @@
+
+         lv_obj_t *cam_col = lv_obj_create(main_row);
+         lv_obj_remove_style_all(cam_col);
+-        lv_obj_set_width(cam_col, LV_PCT(56));
++        lv_obj_set_width(cam_col, LV_PCT(60));
+         lv_obj_set_height(cam_col, LV_PCT(100));
+         lv_obj_clear_flag(cam_col, LV_OBJ_FLAG_SCROLLABLE);
+-        v->cam_parent=cam_col;
+         v->cam_panel=ui_bambu_cam_panel(cam_col, &v->img_cam, &v->lbl_cam_status,
+                                                &v->lbl_camera_name);
++        lv_obj_set_style_pad_hor(v->cam_panel, 4, 0);
+         lv_image_set_inner_align(v->img_cam,LV_IMAGE_ALIGN_CONTAIN);
+         lv_obj_add_flag(v->img_cam,LV_OBJ_FLAG_CLICKABLE);
+         lv_obj_add_event_cb(v->img_cam,on_fullscreen,LV_EVENT_CLICKED,NULL);
+@@ -174,7 +174,6 @@
+     lv_obj_add_flag(content, LV_OBJ_FLAG_SCROLLABLE);
+     lv_obj_set_flex_flow(content, LV_FLEX_FLOW_COLUMN);
+     lv_obj_set_style_pad_row(content, UI_PAD_SM, 0);
+-    v->cam_parent=content;
+     v->cam_panel=ui_bambu_cam_panel(content, &v->img_cam, &v->lbl_cam_status,
+                                            &v->lbl_camera_name);
+     lv_obj_set_height(v->cam_panel, LV_SIZE_CONTENT);
+@@ -228,25 +227,29 @@
+     v->fullscreen=fullscreen;
+     lv_obj_t *viewport = lv_obj_get_parent(v->img_cam);
+     if(fullscreen){
++        /* Use the display area independently of the page shell's reserved space. */
++        lv_obj_t *overlay = lv_obj_create(lv_obj_get_screen(v->root));
++        lv_obj_remove_style_all(overlay);
++        lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_add_flag(overlay, LV_OBJ_FLAG_FLOATING);
++        lv_obj_set_size(overlay, ui_screen_w(), ui_screen_h());
++        lv_obj_align(overlay, LV_ALIGN_CENTER, 0, 0);
++        lv_obj_set_flex_flow(overlay, LV_FLEX_FLOW_COLUMN);
+         lv_obj_set_flex_grow(viewport, 1);
+-        lv_obj_set_parent(v->cam_panel,v->root);
+-        lv_obj_add_flag(v->cam_panel,LV_OBJ_FLAG_FLOATING);
+-        lv_obj_set_size(v->cam_panel,LV_PCT(100),LV_PCT(100));
+-        lv_obj_align(v->cam_panel,LV_ALIGN_CENTER,0,0);
+-        lv_obj_move_foreground(v->cam_panel);
+-        lv_obj_remove_flag(v->exit_fullscreen,LV_OBJ_FLAG_HIDDEN);
+-        lv_obj_move_foreground(v->exit_fullscreen);
++        lv_obj_set_parent(viewport, overlay);
++        lv_obj_set_parent(v->exit_fullscreen, overlay);
++        lv_obj_align(v->exit_fullscreen, LV_ALIGN_TOP_RIGHT, -12, 8);
++        lv_obj_remove_flag(v->exit_fullscreen, LV_OBJ_FLAG_HIDDEN);
+     }else{
+-        lv_obj_set_parent(v->cam_panel,v->cam_parent);
+-        lv_obj_remove_flag(v->cam_panel,LV_OBJ_FLAG_FLOATING);
+-        lv_obj_set_pos(v->cam_panel,0,0);
+-        bool landscape = ui_screen_is_landscape();
+-        lv_obj_set_size(v->cam_panel, LV_PCT(100), landscape ? LV_PCT(100) : LV_SIZE_CONTENT);
+-        if (!landscape) {
++        lv_obj_t *overlay = lv_obj_get_parent(viewport);
++        lv_obj_add_flag(v->exit_fullscreen, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_set_parent(v->exit_fullscreen, v->root);
++        lv_obj_set_parent(viewport, v->cam_panel);
++        lv_obj_delete(overlay);
++        if (!ui_screen_is_landscape()) {
+             lv_obj_set_flex_grow(viewport, 0);
++            lv_obj_update_layout(viewport);
+             fit_portrait_preview(viewport);
+         }
+-        lv_obj_add_flag(v->exit_fullscreen,LV_OBJ_FLAG_HIDDEN);
+-        lv_obj_move_to_index(v->cam_panel, landscape ? 0 : 1);
+     }
+ }
+--- a/bambu_panel/Pages/Job/JobView.h
++++ b/bambu_panel/Pages/Job/JobView.h
+@@ -6,7 +6,7 @@
+     lv_obj_t *root;
+     lv_obj_t *content;
+     lv_obj_t *img_cam;
+-    lv_obj_t *cam_panel, *cam_parent, *exit_fullscreen;
++    lv_obj_t *cam_panel, *exit_fullscreen;
+     bool fullscreen;
+     lv_obj_t *lbl_cam_status;
+     lv_obj_t *lbl_camera_name;
+--- a/bambu_panel/Pages/Remote/Remote.c
++++ b/bambu_panel/Pages/Remote/Remote.c
+@@ -622,7 +622,7 @@
+         return;
+     }
+     const bambu_status_t *s = &v.status;
+-    char text[160];
++    char text[BAMBU_JOB_NAME_CAP + 64];
+     snprintf(text, sizeof(text), "%s  ·  %s", v.printer_name, tr(v.printer_connected ? "在线" : "离线"));
+     label_text(rp.name, text);
+     visible(rp.wall, v.printer_count >= 2);
+--- a/bambu_panel/Pages/Settings/SettingsView.c
++++ b/bambu_panel/Pages/Settings/SettingsView.c
+@@ -23,14 +23,14 @@
+ #include "Remote.h"
+ #include "app_settings.h"
+
+-#if defined(KSDIY_APP_SWITCH)
++#if defined(KSDIY_APP_SWITCH) && defined(KSDIY_HAS_SWITCH_PAGE)
+ extern const page_t page_app_switch;
+ static void open_switch(lv_event_t *e)
+ {
+     (void)e;
+     pm_push(&page_app_switch);
+ }
+-#elif !defined(CONFIG_BAMBU_FACTORY_GATE) && !defined(KSDIY_DUAL_PANEL)
++#elif !defined(KSDIY_APP_SWITCH) && !defined(CONFIG_BAMBU_FACTORY_GATE) && !defined(KSDIY_DUAL_PANEL)
+ extern const page_t page_panel_update;
+ static void open_update(lv_event_t *e)
+ {
+@@ -457,12 +457,12 @@
+     ui_create_label_bind(ver_row, "固件版本", NULL, UI_COLOR_TEXT_SEC);
+     lv_obj_t *lbl_ver = ui_create_label(ver_row, "v" APP_VERSION_STR, UI_FONT_CAPTION, UI_COLOR_TEXT);
+     lv_obj_set_flex_grow(lbl_ver, 1);
+-#if defined(KSDIY_APP_SWITCH)
++#if defined(KSDIY_APP_SWITCH) && defined(KSDIY_HAS_SWITCH_PAGE)
+     ui_create_btn_bind(sys_card, "切换应用与更新", LV_PCT(100), UI_BTN_H_SM, UI_BTN_OUTLINE, open_switch, NULL);
+ #elif defined(KSDIY_DUAL_PANEL)
+     extern void dual_open(lv_event_t *);
+     ui_create_btn_bind(sys_card, "切换到米家屏", LV_PCT(100), UI_BTN_H_SM, UI_BTN_OUTLINE, dual_open, NULL);
+-#elif defined(CONFIG_APP_BAMBU_PANEL) && !defined(CONFIG_BAMBU_FACTORY_GATE)
++#elif !defined(KSDIY_APP_SWITCH) && defined(CONFIG_APP_BAMBU_PANEL) && !defined(CONFIG_BAMBU_FACTORY_GATE)
+     ui_create_btn_bind(sys_card, "固件更新", LV_PCT(100), UI_BTN_H_SM, UI_BTN_OUTLINE, open_update, NULL);
+ #endif
+
+--- a/bambu_panel/bambu/include/bambu_cloud.h
++++ b/bambu_panel/bambu/include/bambu_cloud.h
+@@ -67,6 +67,9 @@
+ bool bambu_cloud_refresh(void);
+ bool bambu_cloud_select(unsigned index, unsigned catalog_revision);
+ bool bambu_cloud_sign_out(void);
++/* Worker only. The caller owns the returned PNG. */
++uint8_t *bambu_cloud_job_cover(const char *serial, const char *name, int plate, size_t *length);
++
+ bool bambu_cloud_media_credentials(const char *serial, bambu_lan_config_t *out);
+ bool bambu_cloud_set_media(const bambu_lan_config_t *cfg);
+ bool bambu_cloud_copy_media(bambu_lan_config_t *out);
+--- a/bambu_panel/bambu/include/bambu_status.h
++++ b/bambu_panel/bambu/include/bambu_status.h
+@@ -13,6 +13,8 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
++
++#define BAMBU_JOB_NAME_CAP 176
+
+ typedef enum {
+     BAMBU_PRINT_UNKNOWN = 0,
+@@ -76,8 +78,8 @@
+     int remaining_minutes;
+     int layer_current;
+     int layer_total;
+-    char task_name[96];
+-    char gcode_file[96];  /* 当前任务 gcode_file 原文（/data/… 为 ramdisk 不可达，候选回退 subtask） */
++    char task_name[BAMBU_JOB_NAME_CAP];
++    char gcode_file[BAMBU_JOB_NAME_CAP];  /* 当前任务 gcode_file 原文（/data/… 为 ramdisk 不可达，候选回退 subtask） */
+     int plate_idx;        /* 当前盘号：0 未知，否则 1..N（封面 = Metadata/plate_N.png） */
+     int speed_level;       /* spd_lvl 1..4 */
+     int speed_mag;         /* 百分比倍率 */
+--- a/bambu_panel/bambu/include/bambu_status_stream.h
++++ b/bambu_panel/bambu/include/bambu_status_stream.h
+@@ -33,7 +33,7 @@
+ #define BAMBUSTREAM_KEY_MAX     23u      /* 最长目标键 "nozzle_target_temper"=20，留余量 */
+ #define BAMBUSTREAM_NUM_MAX     31u      /* JSON 数字原文上限，超过判畸形 */
+ #define BAMBUSTREAM_STATE_MAX   15u      /* gcode_state 捕获上限（已知最长 "RUNNING"=7） */
+-#define BAMBUSTREAM_TASK_MAX    95u      /* = sizeof(bambu_status_t.task_name) - 1 */
++#define BAMBUSTREAM_TASK_MAX    (BAMBU_JOB_NAME_CAP - 1u)
+
+ typedef struct {
+     uint8_t state;      /* 容器内期待什么（L_*） */
+--- a/bambu_panel/bambu/include/bambuddy.h
++++ b/bambu_panel/bambu/include/bambuddy.h
+@@ -155,6 +155,7 @@
+  * calling for a few seconds stops the fetches; 0 stops at once and frees the frame. */
+ void bambuddy_camera_watch(unsigned interval_ms);
+ /* An explicit target controls only this preview, never printer commands. */
++bool bambuddy_camera_connecting(void);
+ int bambuddy_camera_match(const char *serial);
+ void bambuddy_camera_target(unsigned interval_ms, int target);
+ /* message: why there is no picture, or why the shown frame is stale ("" when fresh). */
+--- a/bambu_panel/bambu/include/panel_rtsp.h
++++ b/bambu_panel/bambu/include/panel_rtsp.h
+@@ -5,7 +5,13 @@
+ #define AU_MAX (256u*1024)
+ #define RGB_W 320
+ #define RGB_H 180
+-#define RGB_BYTES (RGB_W*RGB_H*2)
++/* Pass active dimensions with the pixels in the same locked handoff.
++ * LVGL alone fits the frame to the current viewport. */
++typedef struct {
++    uint16_t width, height;
++    uint16_t pixels[RGB_W * RGB_H];
++} panel_rgb_t;
++#define RGB_BYTES sizeof(panel_rgb_t)
+ typedef struct {
+     void *conn;
+     int (*read)(void *,void *,size_t);
+@@ -16,7 +22,7 @@
+     bool keyframes_only;
+     uint8_t *staging; /* optional caller-owned AU_MAX bytes */
+ } panel_io;
+-enum { PANEL_VIDEO_MEMORY = -8, PANEL_VIDEO_DECODE = -10 };
++enum { PANEL_VIDEO_MEMORY = -8, PANEL_VIDEO_DECODE = -10, PANEL_VIDEO_INTERRUPTED = -11 };
+ void panel_video_stats(void);
+ int panel_stream(panel_io *,const char *ip,const char *code);
+ int panel_play(void *tls,const char *ip,const char *code,void (*publish)(const void *));
+--- a/bambu_panel/bambu/src/bambu_camera.c
++++ b/bambu_panel/bambu/src/bambu_camera.c
+@@ -82,6 +82,7 @@
+
+     char access_code[64];
+     bool rtsp;
++    bool interrupted;
+     char expected_serial[32];
+     const char *failure;
+
+@@ -339,6 +340,7 @@
+         if (gen == s_gen) ESP_LOGE(TAG, "RTSPS ended: %d", rc);
+         if (rc == 401 || rc == 403) sess->failure = "摄像头认证失败";
+         if (rc == PANEL_VIDEO_DECODE) sess->failure = "摄像头解码失败";
++        sess->interrupted = rc == PANEL_VIDEO_INTERRUPTED;
+         if (rc == PANEL_VIDEO_MEMORY) return ESP_ERR_NO_MEM;
+         return ESP_FAIL;
+     }
+@@ -431,6 +433,7 @@
+         set_status(BAMBU_CAM_CONNECTING, "正在连接摄像头…");
+
+         sess.failure = NULL;
++        sess.interrupted = false;
+         esp_err_t err = stream_session(&sess);
+
+         if (sess.gen != s_gen) {
+@@ -439,6 +442,14 @@
+
+         }
+
++        /* Established video timed out. Reconnect promptly and reset the
++         * startup backoff, without treating handshake failures as success. */
++        if (sess.interrupted) {
++            backoff_ms = 500;
++            set_status(BAMBU_CAM_CONNECTING, "正在重新连接摄像头…");
++            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(150));
++            continue;
++        }
+         if (err != ESP_OK) {
+
+             set_status(BAMBU_CAM_ERROR, err == ESP_ERR_NO_MEM ? "相机内存不足" :
+--- a/bambu_panel/bambu/src/bambu_cloud.c
++++ b/bambu_panel/bambu/src/bambu_cloud.c
+@@ -530,7 +530,9 @@
+     if (used && (status = fetch_username(token, user)) != 200) return status;
+     if (candidate) {
+         if (!commit_session(candidate)) { message("授权保存失败，请重试登录"); return -1; }
++        xSemaphoreTake(lock, portMAX_DELAY);
+         memcpy(&session, candidate, sizeof(session));
++        xSemaphoreGive(lock);
+     }
+     stop_mqtt();
+     strcpy(username, user);
+@@ -653,7 +655,7 @@
+     memcpy(candidate, &session, sizeof(*candidate));
+     strcpy(candidate->selected, devices[command->index].serial);
+     bool saved = commit_session(candidate);
+-    if (saved) memcpy(&session, candidate, sizeof(session));
++    if (saved) strcpy(session.selected, candidate->selected);
+     wipe(candidate, sizeof(*candidate));
+     free(candidate);
+     if (!saved) { message("打印机选择未能保存"); return; }
+@@ -671,10 +673,10 @@
+     free(empty);
+     if (!saved) { message("退出未保存，请重试"); return false; }
+     stop_mqtt();
+-    wipe(&session, sizeof(session));
+     wipe(challenge_account, sizeof(challenge_account));
+     username[0] = 0;
+     xSemaphoreTake(lock, portMAX_DELAY);
++    wipe(&session, sizeof(session));
+     memset(reports, 0, sizeof(reports));
+     wipe(media_codes, sizeof(media_codes));
+     view.count = view.selected = 0;
+@@ -892,6 +894,53 @@
+     return ok;
+ }
+
++/* Worker only. The caller owns the returned PNG. */
++uint8_t *bambu_cloud_job_cover(const char *serial, const char *name, int plate, size_t *length)
++{
++    if (!lock || !serial || !serial_valid(serial)) return NULL;
++    char *token = malloc(TOKEN_MAX);
++    if (!token) return NULL;
++    xSemaphoreTake(lock, portMAX_DELAY);
++    bool selected = view.signed_in && view.selected < view.count &&
++                    !strcmp(devices[view.selected].serial, serial);
++    if (selected) strcpy(token, session.token);
++    xSemaphoreGive(lock);
++    if (!selected) {
++        free(token);
++        return NULL;
++    }
++
++    char path[128];
++    snprintf(path, sizeof(path), "/v1/user-service/my/tasks?deviceId=%s&limit=1", serial);
++    cJSON *root = NULL;
++    int status = cloud_json(path, NULL, token, &root);
++    wipe(token, TOKEN_MAX);
++    free(token);
++    const cJSON *hit = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(root, "hits"), 0);
++    const cJSON *index = cJSON_GetObjectItemCaseSensitive(hit, "plateIndex");
++    const char *title = string_field(hit, "title");
++    const char *url = string_field(hit, "cover");
++    const cJSON *state = cJSON_GetObjectItemCaseSensitive(hit, "status");
++    bool active = cJSON_IsNumber(state) && state->valueint == 1;
++    bool same = status == 200 && !strcmp(string_field(hit, "deviceId"), serial) &&
++                (active || !strcmp(title, name)) &&
++                (plate <= 0 || !cJSON_IsNumber(index) || index->valueint == plate);
++    printf("[R9] cloud tasks http=%d active=%d title_match=%d same=%d cover=%d\n",
++           status, active, !strcmp(title, name), same, *url != 0);
++    bambu_https_response_t image = {0};
++    if (same && *url) {
++        esp_err_t rc = bambu_https_cover(url, &image);
++        printf("[R9] cloud image rc=%d http=%d bytes=%u\n", rc, image.status, (unsigned)image.length);
++    }
++    cJSON_Delete(root);
++    if (image.status != 200 || image.length < 8 || memcmp(image.body, "\x89PNG\r\n\x1a\n", 8)) {
++        free(image.body);
++        return NULL;
++    }
++    *length = image.length;
++    return (uint8_t *)image.body;
++}
++
+ bool bambu_cloud_media_credentials(const char *serial, bambu_lan_config_t *out)
+ {
+     memset(out, 0, sizeof(*out));
+--- a/bambu_panel/bambu/src/bambu_ftp.c
++++ b/bambu_panel/bambu/src/bambu_ftp.c
+@@ -2,6 +2,8 @@
+  * Bambu LAN FTPS — implicit TLS port 990, user bblp + access code.
+  */
+ #include "bambu_ftp.h"
++#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
++#include "miniz.h"
+
+ #include "esp_err.h"
+ #include "esp_log.h"
+@@ -678,6 +680,32 @@
+ }
+
+ /** 条目名是否为封面目标：Metadata/plate_<N>[_small].png（plate_idx=0 放宽为任意 plate） */
++/* ZIP method 8 uses raw DEFLATE. Both sizes are bounded by the caller. */
++static bool unpack_plate_png(uint8_t *out, uint16_t method, uint32_t packed, uint32_t size)
++{
++    if (method == 8) {
++        uint8_t *input = malloc(packed);
++        if (!input) return false;
++        memcpy(input, out, packed);
++        mz_stream stream = {0};
++        stream.next_in = input;
++        stream.avail_in = packed;
++        stream.next_out = out;
++        stream.avail_out = size;
++        bool ok = false;
++        if (mz_inflateInit2(&stream, -MZ_DEFAULT_WINDOW_BITS) == MZ_OK) {
++            ok = mz_inflate(&stream, MZ_FINISH) == MZ_STREAM_END &&
++                 !stream.avail_in && !stream.avail_out;
++            mz_inflateEnd(&stream);
++        }
++        free(input);
++        if (!ok) return false;
++    } else if (method != 0 || packed != size) {
++        return false;
++    }
++    return size >= 8 && !memcmp(out, "\x89PNG\r\n\x1a\n", 8);
++}
++
+ static bool cover_name_match(const char *name, int plate_idx)
+ {
+     const char *pfx = "Metadata/plate_";
+@@ -1057,7 +1085,8 @@
+     const uint8_t *cd = out + (cd_off - tail_off);
+     const uint8_t *cd_end = cd + cd_size;
+     uint32_t png_off = 0;
+-    uint32_t png_csize = 0;
++    uint32_t png_csize = 0, png_size = 0;
++    uint16_t png_method = 0;
+     char png_name[80];
+     png_name[0] = 0;
+     while (cd + 46 <= cd_end) {
+@@ -1078,16 +1107,20 @@
+         size_t cp = fnlen < sizeof(nm) - 1 ? fnlen : sizeof(nm) - 1;
+         memcpy(nm, cd + 46, cp);
+         nm[cp] = 0;
+-        if (!png_csize && lho != 0xFFFFFFFFu && method == 0 && csize >= 8 && csize <= out_cap &&
++        uint32_t size = rd_le32(cd + 24);
++        if (!png_csize && lho != 0xFFFFFFFFu && (method == 0 || method == 8) &&
++            csize && csize <= out_cap && size >= 8 && size <= out_cap &&
+             cover_name_match(nm, plate_idx)) {
+             png_off = lho;
+             png_csize = csize;
++            png_size = size;
++            png_method = method;
+             snprintf(png_name, sizeof(png_name), "%s", nm);
+         }
+         cd += rec;
+     }
+     if (!png_csize) {
+-        ESP_LOGW(TAG, "cd: no stored plate png in %d entries", (int)cd_cnt);
++        ESP_LOGW(TAG, "cd: no supported plate png in %d entries", (int)cd_cnt);
+         return ESP_ERR_NOT_FOUND;
+     }
+
+@@ -1105,14 +1138,14 @@
+         uint32_t head_extra = (uint32_t)rd_le16(lh + 26) + rd_le16(lh + 28);
+         if (data_skip(data, head_extra, &rerr) == ESP_OK &&
+             data_read_full(data, out, png_csize, &rerr) == ESP_OK &&
+-            out[0] == 0x89 && out[1] == 'P' && out[2] == 'N' && out[3] == 'G') {
++            unpack_plate_png(out, png_method, png_csize, png_size)) {
+             if (out_len) {
+-                *out_len = png_csize;
++                *out_len = png_size;
+             }
+             esp_tls_conn_destroy(data);
+             ftp_retr_finish(ctrl);
+             ESP_LOGI(TAG, "cover via cd: %s %s %u bytes @%lu/%lu", base, png_name,
+-                     (unsigned)png_csize, (unsigned long)png_off, (unsigned long)fsize);
++                     (unsigned)png_size, (unsigned long)png_off, (unsigned long)fsize);
+             return ESP_OK;
+         }
+         err = ESP_FAIL;
+@@ -1244,9 +1277,10 @@
+                     /* 超长名剩余部分 + extra 统称前缀 */
+                     uint32_t pre = (uint32_t)exlen + (uint32_t)(fnlen - want_name);
+
+-                    bool matched = cover_name_match(name, plate_idx) && method == 0;
++                    uint32_t size = method == 0 ? csize : rd_le32(hdr + 22);
++                    bool matched = cover_name_match(name, plate_idx) && (method == 0 || method == 8);
+                     bool consumed = false;
+-                    if (matched && ((flags & 0x08) || csize == 0)) {
++                    if (matched && method == 0 && ((flags & 0x08) || csize == 0)) {
+                         /* 流式条目：zip 侧长度未知，按 PNG chunk 结构读到 IEND */
+                         size_t got = 0;
+                         if (z_discard(zs, pre) && z_copy_png(zs, out, out_cap, &got)) {
+@@ -1270,16 +1304,15 @@
+                             break;
+                         }
+                         consumed = true;
+-                    } else if (matched && csize >= 8 && csize <= out_cap) {
++                    } else if (matched && csize && csize <= out_cap && size >= 8 && size <= out_cap) {
+                         if (z_discard(zs, pre) && z_take(zs, out, csize) &&
+-                            out[0] == 0x89 && out[1] == 'P' && out[2] == 'N' &&
+-                            out[3] == 'G') {
++                            unpack_plate_png(out, method, csize, size)) {
+                             if (out_len) {
+-                                *out_len = csize;
++                                *out_len = size;
+                             }
+                             result = ESP_OK;
+                             ESP_LOGI(TAG, "cover %s: %s %u bytes (%u KB streamed)", rel_path,
+-                                     name, (unsigned)csize, (unsigned)(zs->streamed >> 10));
++                                     name, (unsigned)size, (unsigned)(zs->streamed >> 10));
+                             break;
+                         }
+                         why = zs->err ? "png read err" : "eof";
+--- a/bambu_panel/bambu/src/bambuddy.c
++++ b/bambu_panel/bambu/src/bambuddy.c
+@@ -369,7 +369,7 @@
+         f->chamber = s->chamber_temp;
+         f->hms_count = s->hms_count;
+         snprintf(f->alert, sizeof(f->alert), "%s", s->hms_count ? s->hms_summary : "");
+-        snprintf(f->task, sizeof(f->task), "%s", s->task_name);
++        strlcpy(f->task, s->task_name, sizeof(f->task));
+         fleet_status_at[i] = xTaskGetTickCount();
+         fleet_revision++;
+         break;
+@@ -1293,6 +1293,16 @@
+     return id;
+ }
+
++bool bambuddy_camera_connecting(void)
++{
++    if (!lock) return false;
++    locked();
++    bool pending = view.configured &&
++                   (view.link == BAMBUDDY_CONNECTING || view.link == BAMBUDDY_UNREACHABLE);
++    unlocked();
++    return pending;
++}
++
+ int bambuddy_camera_match(const char *serial)
+ {
+     if (!lock) return -1;
+--- a/bambu_panel/bambu/src/panel_video.c
++++ b/bambu_panel/bambu/src/panel_video.c
+@@ -20,9 +20,12 @@
+ static void *surface;
+ static size_t capacity;
+ /* F101 has identity-mapped DMA. The shared JPEG surface and the IDR scratch
+- * are HAL allocations, not members of Cedar's private ion allocation list. */
++ * are outside Cedar's private ion allocation list. */
+ enum { IDR_SCRATCH = 512 * 1024 };
+ static struct ScMemOpsS *original;
++/* One RTSP worker owns the decoder. Keep its DMA storage independent
++ * of heap fragmentation after TLS, cover downloads and page switches. */
++static uint8_t idr_storage[IDR_SCRATCH] __attribute__((aligned(4096)));
+ static uint8_t *scratch;
+ static int mv_bytes;
+ static bool submitted, alloc_failed;
+@@ -51,7 +54,10 @@
+         return scratch;
+     }
+     void *p=original->palloc(bytes,ve,self);
+-    if (!p) alloc_failed=true;
++    if (!p) {
++        alloc_failed=true;
++        printf("[R9] decoder allocation failed bytes=%d free=%u\n",bytes,(unsigned)xPortGetFreeHeapSize());
++    }
+     return p;
+ }
+
+@@ -86,6 +92,7 @@
+     unsigned frames;
+     void (*publish)(const void *);
+     uint32_t last;
++    esp_tls_t *tls;
+ } video;
+
+ static bool start(video *v,const uint8_t *data,size_t len)
+@@ -150,12 +157,15 @@
+     if(pic->nBufSize<0 || total>(size_t)pic->nBufSize || total>capacity ||
+        pic->pData1!=pic->pData0+ybytes)return false;
+     InvalidDcacheRegion((unsigned long)surface,total);
+-    uint16_t *dst=(uint16_t *)fb;memset(dst,0,(size_t)dw*dh*2);
+-    int ox=(dw-rw)/2,oy=(dh-rh)/2;uint16_t xmap[RGB_W];
++    if (rw <= 0 || rh <= 0 || rw > dw || rh > dh) return false;
++    panel_rgb_t *frame = (panel_rgb_t *)fb;
++    frame->width = rw;
++    frame->height = rh;
++    uint16_t xmap[RGB_W];
+     for(int x=0;x<rw;x++){int sx=(int)((int64_t)x*sw/rw)+pic->nLeftOffset;xmap[x]=(uint16_t)sx;}
+     for(int y=0;y<rh;y++){
+         int sy=(int)((int64_t)y*sh/rh)+pic->nTopOffset;
+-        uint16_t *out=dst+(y+oy)*dw+ox;
++        uint16_t *out=frame->pixels+y*rw;
+         for(int x=0;x<rw;x++)
+             out[x]=jpeg_mb32_pixel((const uint8_t*)pic->pData0,
+                                     (const uint8_t*)pic->pData1,pic->nWidth,xmap[x],sy);
+@@ -163,8 +173,19 @@
+     return true;
+ }
+ static uint32_t millis(void){return esp_timer_get_time()/1000;}
+-static int receive(void *t,void *p,size_t n){return esp_tls_conn_read(t,p,n);}
+-static int send_data(void *t,const void *p,size_t n){return esp_tls_conn_write(t,p,n);}
++static int receive(void *ctx,void *p,size_t n)
++{
++    video *v = ctx;
++    /* Interleaved control packets can keep a stalled stream alive.
++     * Bound the wait by time since the last published keyframe. */
++    if (v->frames) {
++        uint32_t age = millis() - v->last;
++        if (age >= 3000) return -1;
++        f101_tls_read_timeout(v->tls, 3000 - age);
++    }
++    return esp_tls_conn_read(v->tls, p, n);
++}
++static int send_data(void *t,const void *p,size_t n){return esp_tls_conn_write(((video *)t)->tls,p,n);}
+
+ static bool decode_frame(void *ctx,uint8_t *data,size_t len)
+ {
+@@ -242,16 +263,15 @@
+
+ int panel_play(void *tls,const char *ip,const char *code,void (*publish)(const void *))
+ {
+-    video v={.publish=publish};
+-    scratch=hal_malloc_align(IDR_SCRATCH,4096);
+-    if (!scratch) return PANEL_VIDEO_MEMORY;
++    video v={.publish=publish,.tls=tls};
++    scratch=idr_storage;
+     alloc_failed=false;
+     mv_slots=0;
+-    panel_io io={tls,receive,send_data,millis,&v,decode,true,scratch};
++    panel_io io={&v,receive,send_data,millis,&v,decode,true,scratch};
+     int rc=panel_stream(&io,ip,code);
+     if(v.failure)rc=alloc_failed ? PANEL_VIDEO_MEMORY : v.failure;
++    else if (v.frames && (rc == -5 || rc == -9)) rc = PANEL_VIDEO_INTERRUPTED;
+     if(v.dec)DestroyVideoDecoder(v.dec);
+-    hal_free_align(scratch);
+     scratch=NULL;
+     if(surface){
+         surface=NULL;
+--- a/bambu_panel/bambu/src/worker.inc
++++ b/bambu_panel/bambu/src/worker.inc
+@@ -43,6 +43,26 @@
+     cam.failures = 0;
+     cam_frame_at = now;
+     unlocked();
++    /* Keep only two compressed frames. Wait for the UI to return its
++     * previous slot, never holding the lock across a delay. If the UI is
++     * busy, drop the pending frame and reuse its storage instead. */
++    while (!*jpeg) {
++        locked();
++        if (!stream_current_locked(job)) {
++            unlocked();
++            return;
++        }
++        if (!cam.len || xTaskGetTickCount()-now >= pdMS_TO_TICKS(250)) {
++            *jpeg = cam.jpeg;
++            *capacity = cam.capacity;
++            cam.jpeg = NULL;
++            cam.capacity = cam.len = 0;
++            unlocked();
++            break;
++        }
++        unlocked();
++        vTaskDelay(1);
++    }
+     unsigned ms = (now-job->last)*portTICK_PERIOD_MS;
+     job->last = now;
+     job->frames++;
+--- a/bambu_panel/port/bambu_https.h
++++ b/bambu_panel/port/bambu_https.h
+@@ -14,6 +14,8 @@
+     size_t length;
+ } bambu_https_response_t;
+
++esp_err_t bambu_https_cover(const char *url, bambu_https_response_t *out);
++
+ /* Fixed Bambu China API host. No redirects. */
+ esp_err_t bambu_https_cn(const char *path, const char *json,
+                          const char *bearer, bambu_https_response_t *out);
+--- a/bambu_panel/port/esp_tls_f101.c
++++ b/bambu_panel/port/esp_tls_f101.c
+@@ -1,5 +1,6 @@
+ /* F101 native TLS; all contexts are connection-local. No simulator backend. */
+ #include "esp_tls.h"
++#include "camera_intermediates.h"
+ #include "esp_log.h"
+ #include "esp_timer.h"
+ #include "freertos/FreeRTOS.h"
+@@ -189,6 +190,11 @@
+         size_t root_len = serial ? sizeof(printer_ca_pem) : mi_http_ca_pem_len;
+         rc = mbedtls_x509_crt_parse(&t->ca, roots, root_len);
+         if (rc < 0 || !t->ca.raw.p) goto fail;
++        if (serial && (port == 322 || port == 990 || cfg->ftp_control)) {
++            stage = "printer intermediates";
++            rc = add_camera_intermediates(&t->ca);
++            if (rc != 0) goto fail;
++        }
+         mbedtls_ssl_conf_ca_chain(&t->config, &t->ca, NULL);
+         mbedtls_ssl_conf_authmode(&t->config, MBEDTLS_SSL_VERIFY_REQUIRED);
+     } else {
+--- a/ksdiy_bambu_ctl.c
++++ b/ksdiy_bambu_ctl.c
+@@ -24,6 +24,11 @@
+     ui_bambu_open_lan_media(true,NULL);
+ }
+ #include "bambu_panel/Pages/Home/Home.h"
++static void open_home_detail(void *arg) { (void)arg; home_show_selected_cloud(); }
++extern void job_camera_toggle_fullscreen(void);
++static void toggle_preview(void *arg) { (void)arg; job_camera_toggle_fullscreen(); }
++extern void job_camera_direct(void);
++static void direct_preview(void *arg) { (void)arg; job_camera_direct(); }
+ static void open_home_camera(void *arg) { (void)arg; home_open_media(true); }
+ #include "bambuddy.h"
+ extern void r7_preview_stats(void);
+@@ -100,6 +105,12 @@
+         return ui_post(preview_activity,NULL) ? 0 : -1;
+     if(argc==2 && !strcmp(argv[1],"remote_camera"))
+         return ui_post(open_remote_preview,NULL) ? 0 : -1;
++    if(argc==2 && !strcmp(argv[1],"home_detail"))
++        return ui_post(open_home_detail,NULL) ? 0 : -1;
++    if(argc==2 && !strcmp(argv[1],"camera_fullscreen"))
++        return ui_post(toggle_preview,NULL) ? 0 : -1;
++    if(argc==2 && !strcmp(argv[1],"camera_direct"))
++        return ui_post(direct_preview,NULL) ? 0 : -1;
+     if(argc==2 && !strcmp(argv[1],"home_camera"))
+         return ui_post(open_home_camera,NULL) ? 0 : -1;
+     if(argc==3 && !strcmp(argv[1],"cloud_index")){
+--- a/mihome_panel/port/mi_http_f101.c
++++ b/mihome_panel/port/mi_http_f101.c
+@@ -315,14 +315,14 @@
+ #ifdef CONFIG_APP_BAMBU_PANEL
+ /* Reuse the same bounded response parser. Cloud credentials travel only to
+  * the chosen, certificate-verified China host, without following redirects. */
+-esp_err_t bambu_https_cn(const char *path, const char *json,
+-                         const char *bearer, bambu_https_response_t *out)
++static esp_err_t bambu_https_get_or_post(const char *host, const char *path, const char *json,
++                                          const char *bearer, size_t limit, bambu_https_response_t *out)
+ {
+     if (!out || !path || *path != '/' || !clean(path) || strchr(path, ' ') ||
+         strlen(path) >= URL_LIMIT || !clean(bearer) || (bearer && strlen(bearer) >= 4096))
+         return ESP_ERR_INVALID_ARG;
+     memset(out, 0, sizeof(*out));
+-    const char *host = "api.bambulab.cn";
++
+     const int timeout_ms = 12000;
+     size_t cap = URL_LIMIT + (bearer ? strlen(bearer) : 0) + 1024;
+     char *buffer = malloc(cap);
+@@ -331,6 +331,7 @@
+     esp_tls_t *tls = esp_tls_init();
+     esp_err_t result = ESP_ERR_NO_MEM;
+     if (!buffer || !in || !response || !tls) goto done;
++    response->body_limit = limit;
+     const esp_tls_cfg_t cfg = {.timeout_ms = timeout_ms};
+     result = ESP_FAIL;
+     if (esp_tls_conn_new_sync(host, (int)strlen(host), 443, &cfg, tls) != 1) goto done;
+@@ -339,7 +340,7 @@
+     int n = snprintf(buffer, cap,
+         "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: KSDIY-BambuPanel/0.1\r\n"
+         "X-BBL-Client-Name: KSDIY-BambuPanel\r\nX-BBL-Client-Type: homeautomation\r\n"
+-        "Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n%s%s%s",
++        "Accept: application/json, image/png\r\nAccept-Encoding: identity\r\nConnection: close\r\n%s%s%s",
+         json ? "POST" : "GET", path, host, bearer ? "Authorization: Bearer " : "",
+         bearer ? bearer : "", bearer ? "\r\n" : "");
+     if (n < 0 || (size_t)n >= cap) { result = ESP_ERR_INVALID_SIZE; goto done; }
+@@ -377,6 +378,33 @@
+     free(in);
+     esp_tls_conn_destroy(tls);
+     return result;
++}
++
++esp_err_t bambu_https_cn(const char *path, const char *json,
++                         const char *bearer, bambu_https_response_t *out)
++{
++    return bambu_https_get_or_post("api.bambulab.cn", path, json, bearer, 0, out);
++}
++
++esp_err_t bambu_https_cover(const char *url, bambu_https_response_t *out)
++{
++    if (!url || strncmp(url, "https://", 8)) return ESP_ERR_INVALID_ARG;
++    const char *start = url + 8;
++    size_t n = strcspn(start, "/");
++    char host[96];
++    if (!n || n >= sizeof(host) || !start[n]) return ESP_ERR_INVALID_ARG;
++    for (size_t i = 0; i < n; ++i)
++        if (!isalnum((unsigned char)start[i]) && start[i] != '-' && start[i] != '.')
++            return ESP_ERR_INVALID_ARG;
++    memcpy(host, start, n);
++    host[n] = 0;
++    const char *suffixes[] = {".bambulab.cn", ".bambulab.com", ".aliyuncs.com", ".bblmw.cn", ".bblmw.com"};
++    for (size_t i = 0; i < sizeof(suffixes)/sizeof(*suffixes); ++i) {
++        size_t len = strlen(suffixes[i]);
++        if (n > len && !strcmp(host + n - len, suffixes[i]))
++            return bambu_https_get_or_post(host, start + n, NULL, NULL, 192u * 1024u, out);
++    }
++    return ESP_ERR_INVALID_ARG;
+ }
+
+ /* Split http(s)://host[:port][/prefix] into its parts. The host is a DNS name or an
