@@ -1,0 +1,562 @@
+--- a/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/Common/bambu_preview.c
++++ b/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/Common/bambu_preview.c
+@@ -389,7 +389,7 @@
+     }
+ 
+     bambu_camera_get_status(state, message, message_size);
+-    if (!started && *state != BAMBU_CAM_UNSUPPORTED) {
++    if (!started && *state != BAMBU_CAM_UNSUPPORTED && *state != BAMBU_CAM_ERROR) {
+         *state = BAMBU_CAM_ERROR;
+         strlcpy(message, "摄像头连接失败", message_size);
+     }
+--- a/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/Pages/Job/Job.c
++++ b/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/Pages/Job/Job.c
+@@ -79,7 +79,7 @@
+         bambu_preview_open(s_job.view.img_cam, &cfg);
+         bool visible = bambu_preview_update(s_job.view.img_cam, &state, message, message_size);
+         configure = state == BAMBU_CAM_ERROR;
+-        if (visible) interval = 400;
++        if (visible) interval = 45;
+         else if (state == BAMBU_CAM_CONNECTING || state == BAMBU_CAM_STREAMING) interval = 120;
+     } else {
+         bambu_preview_close(s_job.view.img_cam);
+--- a/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/bambu/include/bambu_camera.h
++++ b/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/bambu/include/bambu_camera.h
+@@ -20,6 +20,8 @@
+ } bambu_cam_state_t;
+ 
+ void bambu_camera_init(void);
++bool bambu_camera_rtsp_active(void);
++bool bambuddy_background_idle(void);
+ esp_err_t bambu_camera_start(const bambu_lan_config_t *cfg);
+ void bambu_camera_stop(void);
+ 
+--- a/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/bambu/include/panel_rtsp.h
++++ b/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/bambu/include/panel_rtsp.h
+@@ -14,7 +14,10 @@
+     void *decoder;
+     bool (*decode)(void *,uint8_t *,size_t);
+     bool keyframes_only;
++    uint8_t *staging; /* optional caller-owned AU_MAX bytes */
+ } panel_io;
++enum { PANEL_VIDEO_MEMORY = -8, PANEL_VIDEO_DECODE = -10 };
++void panel_video_stats(void);
+ int panel_stream(panel_io *,const char *ip,const char *code);
+ int panel_play(void *tls,const char *ip,const char *code,void (*publish)(const void *));
+ bool panel_read_rgb(uint8_t *,size_t,size_t *,uint32_t *);
+--- a/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/bambu/src/bambu_camera.c
++++ b/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/bambu/src/bambu_camera.c
+@@ -83,6 +83,7 @@
+     char access_code[64];
+     bool rtsp;
+     char expected_serial[32];
++    const char *failure;
+ 
+     uint32_t gen;
+ 
+@@ -215,17 +216,32 @@
+     return session->gen != s_gen;
+ }
+ 
+-static uint8_t *s_rgb;
+-static bool s_rgb_ready;
++bool bambu_camera_rtsp_active(void)
++{
++    taskENTER_CRITICAL();
++    bool active = s_worker && s_worker_sess.rtsp;
++    taskEXIT_CRITICAL();
++    return active;
++}
++
++/* Borrow the worker's converted frame only for a bounded handoff. All
++ * access to the pointer, including revocation on timeout, holds s_lock. */
++static const void *s_rgb;
++static StaticSemaphore_t rgb_taken_storage;
++static SemaphoreHandle_t rgb_taken;
+ 
+ static void publish_rgb(const void *pixels)
+ {
+     xSemaphoreTake(s_lock, portMAX_DELAY);
+-    memcpy(s_rgb, pixels, RGB_BYTES);
+-    s_rgb_ready = true;
++    xSemaphoreTake(rgb_taken, 0);
++    s_rgb = pixels;
+     ++s_frame_seq;
+     xSemaphoreGive(s_lock);
+     set_status(BAMBU_CAM_STREAMING, "实时画面");
++    xSemaphoreTake(rgb_taken, pdMS_TO_TICKS(180));
++    xSemaphoreTake(s_lock, portMAX_DELAY);
++    s_rgb = NULL;
++    xSemaphoreGive(s_lock);
+ }
+ 
+ bool panel_read_rgb(uint8_t *dst, size_t cap, size_t *len, uint32_t *seq)
+@@ -233,10 +249,12 @@
+     *len = 0;
+     bool copied = false;
+     xSemaphoreTake(s_lock, portMAX_DELAY);
+-    if (s_rgb_ready && *seq != s_frame_seq) {
++    if (s_rgb && *seq != s_frame_seq) {
+         *len = RGB_BYTES;
+         if (dst && cap >= RGB_BYTES) {
+             memcpy(dst, s_rgb, RGB_BYTES);
++            s_rgb = NULL;
++            xSemaphoreGive(rgb_taken);
+             *seq = s_frame_seq;
+             copied = true;
+         }
+@@ -309,9 +327,19 @@
+ 
+ 
+     if (sess->rtsp) {
++        int retries = 80;
++        while (!bambuddy_background_idle() && gen == s_gen && retries-- > 0)
++            vTaskDelay(pdMS_TO_TICKS(25));
++        if (gen != s_gen || !bambuddy_background_idle()) {
++            esp_tls_conn_destroy(tls);
++            return ESP_ERR_TIMEOUT;
++        }
+         int rc = panel_play(tls, sess->printer_ip, sess->access_code, publish_rgb);
+         esp_tls_conn_destroy(tls);
+         if (gen == s_gen) ESP_LOGE(TAG, "RTSPS ended: %d", rc);
++        if (rc == 401 || rc == 403) sess->failure = "摄像头认证失败";
++        if (rc == PANEL_VIDEO_DECODE) sess->failure = "摄像头解码失败";
++        if (rc == PANEL_VIDEO_MEMORY) return ESP_ERR_NO_MEM;
+         return ESP_FAIL;
+     }
+     uint8_t auth[80];
+@@ -402,6 +430,7 @@
+ 
+         set_status(BAMBU_CAM_CONNECTING, "正在连接摄像头…");
+ 
++        sess.failure = NULL;
+         esp_err_t err = stream_session(&sess);
+ 
+         if (sess.gen != s_gen) {
+@@ -412,7 +441,8 @@
+ 
+         if (err != ESP_OK) {
+ 
+-            set_status(BAMBU_CAM_ERROR, "摄像头连接失败");
++            set_status(BAMBU_CAM_ERROR, err == ESP_ERR_NO_MEM ? "相机内存不足" :
++                       sess.failure ? sess.failure : "摄像头连接失败");
+ 
+         } else {
+ 
+@@ -484,8 +514,6 @@
+     wait_worker_exit();
+     if (s_worker) return false;
+     xSemaphoreTake(s_lock, portMAX_DELAY);
+-    s_rgb_ready = false;
+-    free(s_rgb);
+     s_rgb = NULL;
+     s_jpeg_pub = NULL;
+     s_jpeg_len = 0;
+@@ -512,8 +540,8 @@
+         free_frame_buffer();
+         if (!cfg->serial[0] || strlen(cfg->serial) >= sizeof(s_worker_sess.expected_serial))
+             return ESP_ERR_INVALID_ARG;
+-        s_rgb = malloc(RGB_BYTES);
+-        if (!s_rgb) return ESP_ERR_NO_MEM;
++        if (!rgb_taken) rgb_taken = xSemaphoreCreateBinaryStatic(&rgb_taken_storage);
++        if (!rgb_taken) return ESP_ERR_NO_MEM;
+     }
+     if (cfg->verify_printer || s_worker_sess.rtsp)
+         strlcpy(s_worker_sess.expected_serial, cfg->serial, sizeof(s_worker_sess.expected_serial));
+@@ -528,7 +556,6 @@
+         return ESP_OK;
+     }
+ 
+-    free(s_rgb); s_rgb = NULL;
+     free_frame_buffer();
+     memset(&s_worker_sess, 0, sizeof(s_worker_sess));
+     return ESP_ERR_NO_MEM;
+@@ -544,6 +571,7 @@
+     esp_err_t result;
+     if (bambu_model_camera_tcp_jpeg(cfg->model) || bambu_model_camera_rtsp(cfg->model)) {
+         result = start_session_locked(cfg);
++        if (result == ESP_ERR_NO_MEM) set_status(BAMBU_CAM_ERROR, "相机内存不足");
+     } else if (stop_session_locked()) {
+         free_frame_buffer();
+         set_status(BAMBU_CAM_UNSUPPORTED, "该机型的 RTSP 摄像头暂未支持（P1/A1 可用 LAN 6000）");
+--- a/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/bambu/src/bambuddy.c
++++ b/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/bambu/src/bambuddy.c
+@@ -2,6 +2,7 @@
+ #include "bambuddy.h"
+ #include "bambu_cJSON.h"
+ #include "bambu_https.h"
++#include "bambu_camera.h"
+ #include "esp_log.h"
+ #include "HAL_WiFi.h"
+ #include "ksdiy_power_key.h"
+@@ -1058,6 +1059,18 @@
+     wipe(c, sizeof(*c));
+ }
+ 
++/* Only the REST worker may close its idle TLS connection. A local camera
++ * waits for this acknowledgement before reserving the H.264 buffers. */
++static bool background_idle;
++bool bambuddy_background_idle(void)
++{
++    if (!lock) return true;
++    locked();
++    bool ready = !view.configured || (background_idle && !cam.running);
++    unlocked();
++    return ready;
++}
++
+ static void worker(void *arg)
+ {
+     (void)arg;
+@@ -1071,13 +1084,19 @@
+         }
+         command_t c;
+         if (xQueueReceive(commands, &c, pdMS_TO_TICKS(500)) == pdTRUE) {
+-            locked(); view.busy = true; unlocked();
++            locked(); background_idle = false; view.busy = true; unlocked();
+             handle(&c);
+             locked(); view.busy = false; unlocked();
+             if (c.kind == CMD_CONFIGURE || c.kind == CMD_SELECT || c.kind == CMD_REFRESH) identified = true;
+             last_poll = xTaskGetTickCount();
+             continue;
+         }
++        if (bambu_camera_rtsp_active()) {
++            bambu_http_drop_idle();
++            locked(); background_idle = true; unlocked();
++            continue;
++        }
++        locked(); background_idle = false; unlocked();
+         if (!cfg.url[0] || !HAL_WiFi_IsConnected()) { identified = false; continue; }
+         TickType_t now = xTaskGetTickCount();
+         if (!identified) {
+--- a/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/bambu/src/panel_rtsp.c
++++ b/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/bambu/src/panel_rtsp.c
+@@ -209,6 +209,7 @@
+     }
+     // Cache SPS/PPS from early packets, but only submit video after PLAY succeeds.
+     if(!c->playing || (type!=5 && type!=1))return true;
++    if(c->io->keyframes_only && type==1)return true;
+     if(type==5 && !c->idr){
+         if(!c->ns || !c->np || !append(c,c->sps,c->ns,true) ||
+            !append(c,c->pps,c->np,true))return false;
+@@ -226,6 +227,7 @@
+         if(!c->playing)return true;
+         if(n<3)return false;
+         unsigned type=p[1]&31;
++        if(c->io->keyframes_only && type==1)return !c->fu;
+         if(type!=1 && type!=5)return !c->fu && type==6;
+         if(p[1]&128){
+             if(c->fu || (p[1]&64))return false;
+@@ -329,12 +331,14 @@
+     }
+     if(status!=200)return status;
+     if(!sdp(c))return -2;
+-    if(exchange(c,"SETUP",c->track,"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n")!=200 ||
+-       !c->session[0])return -3;
++    status=exchange(c,"SETUP",c->track,"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n");
++    if(status==401 || status==403)return status;
++    if(status!=200 || !c->session[0])return -3;
+     const char *aggregate=*c->base?c->base:c->uri;
+     status=play(c,aggregate,"Range: npt=0.000-\r\n");
+     if(status==457 || status==400 || status==551)status=play(c,aggregate,"");
+     if(status==459)status=play(c,c->track,"");
++    if(status==401 || status==403)return status;
+     if(status!=200)return -4;
+     c->playing=true;
+     c->have_seq=false;
+@@ -365,9 +369,9 @@
+     client *c=calloc(1,sizeof *c);
+     if(!c)return -8;
+     c->io=io;
+-    c->au=malloc(AU_MAX);
++    c->au=io->staging ? io->staging : malloc(AU_MAX);
+     int result=c->au?run(c,ip,code):-8;
+-    free(c->au);
++    if (!io->staging) free(c->au);
+     free(c);
+     return result;
+ }
+--- a/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/bambu/src/panel_video.c
++++ b/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/bambu/src/panel_video.c
+@@ -1,5 +1,7 @@
+ #include "panel_rtsp.h"
+ #include "esp_tls.h"
++#include "hal_mem.h"
++#include "hal_cache.h"
+ #include "esp_timer.h"
+ #include "FreeRTOS.h"
+ #include <stdio.h>
+@@ -17,6 +19,51 @@
+ static struct ScMemOpsS idr_ops;
+ static void *surface;
+ static size_t capacity;
++/* F101 has identity-mapped DMA. The shared JPEG surface and the IDR scratch
++ * are HAL allocations, not members of Cedar's private ion allocation list. */
++enum { IDR_SCRATCH = 512 * 1024 };
++static struct ScMemOpsS *original;
++static uint8_t *scratch;
++static int mv_bytes;
++static bool submitted, alloc_failed;
++static unsigned mv_slots;
++
++static bool borrowed(void *p)
++{
++    return (surface && (uintptr_t)p-(uintptr_t)surface < capacity) ||
++           (scratch && (uintptr_t)p-(uintptr_t)scratch < IDR_SCRATCH);
++}
++#define PANEL_ADDRESS(fn) static void *panel_##fn(void *p) { \
++    return borrowed(p) ? p : original->fn(p); }
++PANEL_ADDRESS(ve_get_phyaddr)
++PANEL_ADDRESS(ve_get_viraddr)
++PANEL_ADDRESS(cpu_get_phyaddr)
++PANEL_ADDRESS(cpu_get_viraddr)
++#undef PANEL_ADDRESS
++
++static void *idr_alloc(int bytes,void *ve,void *self)
++{
++    /* The two thumbnail slots never reference each other. Only alias the
++     * observed colMV requests after the IDR has been copied to Cedar's VBV. */
++    if (submitted && scratch && mv_bytes && bytes==mv_bytes && mv_slots<2) {
++        ++mv_slots;
++        printf("[R7] IDR mv=%d slot=%u\n",bytes,mv_slots);
++        return scratch;
++    }
++    void *p=original->palloc(bytes,ve,self);
++    if (!p) alloc_failed=true;
++    return p;
++}
++
++static void idr_free(void *p,void *ve,void *self)
++{
++    if (p && p==scratch) {
++        if (mv_slots) --mv_slots;
++        return;
++    }
++    original->pfree(p,ve,self);
++}
++
+ unsigned panel_tile_capacity(const void *ops)
+ {
+     return ops==&idr_ops && surface ? capacity : 0;
+@@ -25,8 +72,16 @@
+ {
+     return ops==&idr_ops && bytes<=capacity ? surface : NULL;
+ }
+-extern void InvalidDcacheRegion(unsigned long,unsigned long);
++
++static volatile uint32_t decoded, published, decode_errors, decode_ms;
++void panel_video_stats(void)
++{
++    printf("[R7] h264=%u published=%u failures=%u h264_ms=%u dma=%u\n",
++           (unsigned)decoded,(unsigned)published,(unsigned)decode_errors,
++           (unsigned)decode_ms,(unsigned)capacity);
++}
+ typedef struct {
++    int failure;
+     VideoDecoder *dec;
+     unsigned frames;
+     void (*publish)(const void *);
+@@ -54,8 +109,20 @@
+     cfg.memops=MemAdapterGetOpsS();
+     if(!cfg.memops)return false;
+     surface=panel_claim_surface(&capacity);
+-    if(!surface){printf("[rtsp] DMA surface unavailable\n");return false;}
+-    idr_ops=*cfg.memops;
++    if(!surface){v->failure=PANEL_VIDEO_MEMORY;printf("[rtsp] DMA surface unavailable\n");return false;}
++    original=cfg.memops;
++    idr_ops=*original;
++    idr_ops.palloc=idr_alloc;
++    idr_ops.pfree=idr_free;
++    idr_ops.ve_get_phyaddr=panel_ve_get_phyaddr;
++    idr_ops.ve_get_viraddr=panel_ve_get_viraddr;
++    idr_ops.cpu_get_phyaddr=panel_cpu_get_phyaddr;
++    idr_ops.cpu_get_viraddr=panel_cpu_get_viraddr;
++    mv_bytes=0;
++    if (stream.nHeight==1080 && refs==1) {
++        if (stream.nWidth==1680) mv_bytes=458752;
++        if (stream.nWidth==1920) mv_bytes=522240;
++    }
+     cfg.memops=&idr_ops;
+     printf("[rtsp] keyframes H264 %dx%d refs=%u free=%u\n",stream.nWidth,stream.nHeight,refs,
+            (unsigned)xPortGetFreeHeapSize());
+@@ -99,7 +166,7 @@
+ static int receive(void *t,void *p,size_t n){return esp_tls_conn_read(t,p,n);}
+ static int send_data(void *t,const void *p,size_t n){return esp_tls_conn_write(t,p,n);}
+ 
+-static bool decode(void *ctx,uint8_t *data,size_t len)
++static bool decode_frame(void *ctx,uint8_t *data,size_t len)
+ {
+     video *v=ctx;
+     if(!v->dec && !start(v,data,len)){
+@@ -121,6 +188,10 @@
+     info.pData=buf;info.nLength=len;
+     info.bIsFirstPart=info.bIsLastPart=1;
+     if(SubmitVideoStreamData(v->dec,&info,0))return false;
++    /* No compressed bytes are read from staging after Submit. Discard
++     * CPU cache lines before VE writes the synchronous IDR scratch. */
++    hal_dcache_clean_invalidate((unsigned long)scratch,IDR_SCRATCH);
++    submitted=true;
+     for(int i=0;i<16;i++){
+         int rc=DecodeVideoStream(v->dec,0,1,0,-1);
+         if(rc<0 || rc==VDECODE_RESULT_UNSUPPORTED){
+@@ -129,12 +200,14 @@
+         }
+         VideoPicture *pic;
+         while((pic=RequestPicture(v->dec,0))){
++            decoded++;
+             bool ok=true;
+             if(!v->last || millis()-v->last>=100){
+                 // Compressed data is now in CedarX's own ring. Reuse the AU until return.
+                 ok=convert(pic,data);
+                 if(ok){
+                     v->publish(data);
++                    published++;
+                     v->last=millis();
+                     if(++v->frames==1 || v->frames%300==0)
+                         printf("[rtsp] displayed=%u free=%u\n",v->frames,(unsigned)xPortGetFreeHeapSize());
+@@ -152,12 +225,34 @@
+     return false;
+ }
+ 
++static bool decode(void *ctx,uint8_t *data,size_t len)
++{
++    video *v=ctx;
++    uint32_t before=millis();
++    bool ok=decode_frame(ctx,data,len);
++    submitted=false;
++    InvalidDcacheRegion((unsigned long)scratch,IDR_SCRATCH);
++    decode_ms=millis()-before;
++    if(!ok){
++        decode_errors++;
++        if(!v->failure)v->failure=PANEL_VIDEO_DECODE;
++    }
++    return ok;
++}
++
+ int panel_play(void *tls,const char *ip,const char *code,void (*publish)(const void *))
+ {
+     video v={.publish=publish};
+-    panel_io io={tls,receive,send_data,millis,&v,decode,true};
++    scratch=hal_malloc_align(IDR_SCRATCH,4096);
++    if (!scratch) return PANEL_VIDEO_MEMORY;
++    alloc_failed=false;
++    mv_slots=0;
++    panel_io io={tls,receive,send_data,millis,&v,decode,true,scratch};
+     int rc=panel_stream(&io,ip,code);
++    if(v.failure)rc=alloc_failed ? PANEL_VIDEO_MEMORY : v.failure;
+     if(v.dec)DestroyVideoDecoder(v.dec);
++    hal_free_align(scratch);
++    scratch=NULL;
+     if(surface){
+         surface=NULL;
+         capacity=0;
+--- a/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/port/bambu_https.h
++++ b/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/bambu_panel/port/bambu_https.h
+@@ -21,6 +21,7 @@
+ /* A user-configured Bambuddy server: base_url is http(s)://host[:port][/prefix].
+  * Sends "X-API-Key", never follows redirects, and returns any HTTP status with its body
+  * (so 401/403 details reach the UI). https:// verifies the certificate against the public CA bundle. */
++void bambu_http_drop_idle(void);
+ esp_err_t bambu_http_request(const char *base_url, const char *method, const char *path,
+                              const char *api_key, const char *json, size_t body_limit,
+                              int timeout_ms, bambu_https_response_t *out);
+--- a/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/ksdiy_bambu_ctl.c
++++ b/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/ksdiy_bambu_ctl.c
+@@ -10,6 +10,21 @@
+ #include "bambu_discovery.h"
+ #include "bambu_ftp.h"
+ #include "bambu_camera.h"
++#include "panel_rtsp.h"
++#include "lvgl.h"
++#include "bambu_panel/Common/ui_bambu.h"
++static void preview_activity(void *arg)
++{
++    (void)arg;
++    lv_display_trigger_activity(lv_display_get_default());
++}
++static void open_remote_preview(void *arg)
++{
++    (void)arg;
++    ui_bambu_open_lan_media(true,NULL);
++}
++#include "bambu_panel/Pages/Home/Home.h"
++static void open_home_camera(void *arg) { (void)arg; home_open_media(true); }
+ #include "bambuddy.h"
+ extern void r7_preview_stats(void);
+ #include "bambu_profile.h"
+@@ -81,6 +96,24 @@
+                cloud.catalog_revision, cloud.busy, cloud.message);
+         return 0;
+     }
++    if(argc==2 && !strcmp(argv[1],"camera_activity"))
++        return ui_post(preview_activity,NULL) ? 0 : -1;
++    if(argc==2 && !strcmp(argv[1],"remote_camera"))
++        return ui_post(open_remote_preview,NULL) ? 0 : -1;
++    if(argc==2 && !strcmp(argv[1],"home_camera"))
++        return ui_post(open_home_camera,NULL) ? 0 : -1;
++    if(argc==3 && !strcmp(argv[1],"cloud_index")){
++        bambu_cloud_view_t cloud;
++        bambu_cloud_device_t selected;
++        bambu_cloud_selected_snapshot(&cloud,&selected);
++        char *end;
++        unsigned long index=strtoul(argv[2],&end,10);
++        bool ok=end!=argv[2] && !*end && cloud.signed_in && !cloud.busy &&
++                index<cloud.count && (index==cloud.selected ||
++                bambu_cloud_select((unsigned)index,cloud.catalog_revision));
++        printf("[R7] accepted=%d\n",ok);
++        return ok ? 0 : -1;
++    }
+     if(argc==3 && !strcmp(argv[1],"camera_model")){
+         bambuddy_camera_diagnostics(argv[2]);
+         return 0;
+@@ -88,6 +121,7 @@
+     if(argc==2 && !strcmp(argv[1],"status")){
+         bambuddy_camera_diagnostics(NULL);
+         r7_preview_stats();
++        panel_video_stats();
+         app_jpeg_dec_debug_status();
+         bambu_svc_snapshot_t s;bambu_service_snapshot(&s);
+         bambu_cam_state_t cam;char message[96];bambu_camera_get_status(&cam,message,sizeof(message));
+--- a/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/mihome_panel/port/mi_http_f101.c
++++ b/lichee/rtos/projects/f101s3/ksdiy_f101s3/src/mihome_panel/port/mi_http_f101.c
+@@ -418,6 +418,13 @@
+  * on a connection the server just closed fails before any reply byte and is
+  * retried once on a fresh connection, which is safe only for reads. */
+ static esp_tls_t *s_keep;
++void bambu_http_drop_idle(void)
++{
++    if (s_keep) {
++        esp_tls_conn_destroy(s_keep);
++        s_keep = NULL;
++    }
++}
+ static char s_keep_origin[128];
+ static int64_t s_keep_used;
+ #define KEEP_IDLE_US (4 * 1000000LL)   /* uvicorn closes idle connections after 5 s */
+@@ -442,8 +449,7 @@
+     const bool reuse = !strcmp(method, "GET");
+     if (s_keep && (!reuse || strcmp(origin, s_keep_origin) ||
+                    esp_timer_get_time() - s_keep_used > KEEP_IDLE_US || !f101_tls_reusable(s_keep))) {
+-        esp_tls_conn_destroy(s_keep);
+-        s_keep = NULL;
++        bambu_http_drop_idle();
+     }
+     char *buffer = malloc(URL_LIMIT);
+     input_t *in = calloc(1, sizeof(*in));
+--- a/lichee/rtos-components/aw/multimedia/libcedarc/vdecoder/vdecoder.c
++++ b/lichee/rtos-components/aw/multimedia/libcedarc/vdecoder/vdecoder.c
+@@ -452,7 +452,13 @@
+ 
+     if(pVconfig->bSecureosEn == 1)
+         pVconfig->memops = SecureMemAdapterGetOpsS();
+-    else
++    else if (pVconfig->bThumbnailMode &&
++             pVideoInfo->eCodecFormat == VIDEO_CODEC_FORMAT_H264 &&
++             panel_tile_capacity(pVconfig->memops)) {
++        /* The panel owns this adapter until DestroyVideoDecoder returns.
++         * Replacing it here would send the FBM back to the general heap. */
++        printf("[R7] RTSP reserved DMA=%u\n", panel_tile_capacity(pVconfig->memops));
++    } else
+         pVconfig->memops = MemAdapterGetOpsS();
+ 
+     p->memops = pVconfig->memops;

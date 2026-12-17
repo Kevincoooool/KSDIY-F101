@@ -1,0 +1,488 @@
+--- a/bambu_panel/Common/bambu_preview.c
++++ b/bambu_panel/Common/bambu_preview.c
+@@ -1,4 +1,5 @@
+ #include "bambu_preview.h"
++#include <stdio.h>
+ #include "panel_rtsp.h"
+ 
+ #include "app_jpeg_dec.h"
+@@ -32,6 +33,47 @@
+ } preview_request_t;
+ 
+ static preview_t preview;
++static uint32_t submitted, drawn_sequence;
++static volatile uint32_t drawn, last_decode_ms, presses, max_gap_ms;
++static uint32_t last_poll;
++static bool was_pressed;
++
++/* Count only new frames that reached the Job image draw callback. */
++void r7_preview_draw(lv_event_t *e)
++{
++    if (preview.image == lv_event_get_target(e) && preview.descriptor.data &&
++        submitted != drawn_sequence) {
++        drawn_sequence=submitted;
++        drawn++;
++    }
++}
++
++bool r7_touch_busy(void)
++{
++    uint32_t now=lv_tick_get();
++    uint32_t elapsed=now-last_poll;
++    if (last_poll && elapsed>max_gap_ms) max_gap_ms=elapsed;
++    last_poll=now;
++    bool pressed=false;
++    for (lv_indev_t *d=lv_indev_get_next(NULL); d; d=lv_indev_get_next(d))
++        if (lv_indev_get_type(d)==LV_INDEV_TYPE_POINTER &&
++            lv_indev_get_state(d)==LV_INDEV_STATE_PRESSED) pressed=true;
++    if (pressed && !was_pressed) presses++;
++    was_pressed=pressed;
++    return pressed;
++}
++
++void r7_preview_resume(void)
++{
++    last_poll=max_gap_ms=0;
++    was_pressed=false;
++}
++
++void r7_preview_stats(void)
++{
++    printf("[R7] drawn=%u decode_ms=%u presses=%u poll_max_ms=%u\n",
++           (unsigned)drawn,(unsigned)last_decode_ms,(unsigned)presses,(unsigned)max_gap_ms);
++}
+ static TaskHandle_t worker_handle;
+ static preview_request_t pending;
+ static uint32_t completed;
+@@ -228,7 +270,9 @@
+ static void read_frame(frame_reader_t reader, size_t limit)
+ {
+     size_t length = 0;
+-    if (!reader(snapshot, snapshot_capacity, &length, &preview.sequence)) {
++    if (!reader) {
++        if (!bambuddy_camera_take(&snapshot,&snapshot_capacity,&length,&preview.sequence)) return;
++    } else if (!reader(snapshot, snapshot_capacity, &length, &preview.sequence)) {
+         if (length <= snapshot_capacity || length > limit) return;
+ 
+         const size_t step = 8192;
+@@ -254,8 +298,10 @@
+         }
+         rgb = NULL;
+         width = height = 0;
++        uint32_t start=lv_tick_get();
+         esp_err_t result = app_jpeg_dec_process_to(snapshot, length, 480, 270, &rgb,
+                                                   &width, &height);
++        last_decode_ms=lv_tick_elaps(start);
+         preview.out_of_memory = result == ESP_ERR_NO_MEM;
+         if (result != ESP_OK || !rgb) return;
+         preview.jpeg_length = length;
+@@ -272,6 +318,7 @@
+     d->data = rgb;
+     d->data_size = width * height * 2;
+     lv_image_set_src(preview.image, d);
++    submitted++;
+     lv_obj_invalidate(preview.image);
+ }
+ 
+@@ -311,7 +358,7 @@
+             preview.descriptor.data = NULL;
+         }
+     }
+-    if (remote == BAMBUDDY_CAM_LIVE) read_frame(bambuddy_camera_read_frame, BAMBUDDY_CAMERA_MAX);
++    if (remote == BAMBUDDY_CAM_LIVE) read_frame(NULL, BAMBUDDY_CAMERA_MAX);
+     const bool visible = remote == BAMBUDDY_CAM_LIVE && preview.descriptor.data;
+     *state = visible ? BAMBU_CAM_STREAMING :
+              remote == BAMBUDDY_CAM_ERROR ? BAMBU_CAM_ERROR : BAMBU_CAM_CONNECTING;
+--- a/bambu_panel/Pages/Job/Job.c
++++ b/bambu_panel/Pages/Job/Job.c
+@@ -37,6 +37,9 @@
+ } job_presenter_t;
+ 
+ static job_presenter_t s_job;
++extern void r7_preview_draw(lv_event_t *);
++extern void r7_preview_resume(void);
++extern bool r7_touch_busy(void);
+ 
+ static void update_label(lv_obj_t *label, const char *text)
+ {
+@@ -61,12 +64,12 @@
+     uint32_t interval = 600;
+     bool configure = false;
+     if (JobModel_IsRemote(serial)) {
+-        /* No LAN path to the printer: Bambuddy snapshots, about one every 2 s. */
++        /* The stream worker replaces the pending frame while touch owns the UI. */
+         bambu_cam_state_t state;
+         bambu_preview_open_remote(s_job.view.img_cam, JOB_REMOTE_CAMERA_MS);
+         bool visible = bambu_preview_update(s_job.view.img_cam, &state, message, message_size);
+         if (visible && !message[0]) strlcpy(message, "远程画面", message_size);   /* the title names Bambuddy */
+-        interval = visible ? 400 : 150;
++        interval = visible ? 45 : 90;
+     } else if (ui_bambu_media_is_resolving()) {
+         bambu_preview_close(s_job.view.img_cam);
+         strlcpy(message, "正在查找打印机…", message_size);
+@@ -284,7 +287,7 @@
+ 
+ static void timer_cb(lv_timer_t *t)
+ {
+-    if (bambu_scroll_is_active()) return;
++    if (r7_touch_busy() || bambu_scroll_is_active()) return;
+     /* Poll promptly for the first JPEG; keep conversion out of drag frames. */
+     lv_timer_set_period(t, job_update_preview());
+ }
+@@ -295,6 +298,7 @@
+     memset(&s_job, 0, sizeof(s_job));
+     JobView_Create(&s_job.view, parent, on_pause, on_cancel, on_light, on_photo,
+                    on_fullscreen, on_record, on_connect_camera);
++    lv_obj_add_event_cb(s_job.view.img_cam,r7_preview_draw,LV_EVENT_DRAW_MAIN_END,NULL);
+     s_job.job_cover = bambu_job_cover_create(s_job.view.img_cover, s_job.view.lbl_cover_ph);
+     if (!ui_screen_is_landscape()) bambu_scroll_bind(s_job.view.content, UI_COLOR_BG);
+     s_job.timer = lv_timer_create(timer_cb, 120, NULL);
+@@ -334,6 +338,7 @@
+     (void)user_data;
+     if (!ui_screen_is_landscape()) bambu_scroll_resume(s_job.view.root);
+     if (s_job.timer) {
++        r7_preview_resume();
+         lv_timer_resume(s_job.timer);
+         lv_timer_set_period(s_job.timer, 120);
+     }
+--- a/bambu_panel/bambu/include/bambuddy.h
++++ b/bambu_panel/bambu/include/bambuddy.h
+@@ -156,8 +156,9 @@
+ void bambuddy_camera_watch(unsigned interval_ms);
+ /* message: why there is no picture, or why the shown frame is stale ("" when fresh). */
+ bambuddy_cam_t bambuddy_camera_status(char *message, size_t cap);
+-/* Same contract as bambu_camera_read_frame(): a short buffer gets the needed size in *len. */
+-bool bambuddy_camera_read_frame(uint8_t *jpeg, size_t capacity, size_t *len, uint32_t *seq);
++/* Exchange malloc-owned buffers. No network thread may write the UI snapshot. */
++bool bambuddy_camera_take(uint8_t **jpeg, size_t *capacity, size_t *len, uint32_t *seq);
++void bambuddy_camera_diagnostics(const char *model);
+ 
+ /* Multi-printer wall. While a page keeps calling this (a lease, like the camera's), the
+  * worker reads every printer's status in turn: each about every 5 s, slower past 8. */
+--- a/bambu_panel/bambu/src/bambuddy.c
++++ b/bambu_panel/bambu/src/bambuddy.c
+@@ -74,7 +74,7 @@
+     unsigned interval_ms;      /* 0 = nobody watching */
+     TickType_t lease;          /* last bambuddy_camera_watch() */
+     uint8_t *jpeg;
+-    size_t len;
++    size_t len, capacity;
+     uint32_t seq, generation;
+     bool running, renew;
+     unsigned failures;
+@@ -119,7 +119,7 @@
+     cam.failures = 0;
+     free(cam.jpeg);
+     cam.jpeg = NULL;
+-    cam.len = 0;
++    cam.capacity = cam.len = 0;
+     cam.message[0] = 0;
+     cam.state = cam.interval_ms ? BAMBUDDY_CAM_LOADING : BAMBUDDY_CAM_IDLE;
+     cam_frame_at = 0;
+@@ -684,7 +684,7 @@
+     } else if (ok) {
+         free(cam.jpeg);
+         cam.jpeg = jpeg;
+-        cam.len = len;
++        cam.capacity = cam.len = len;
+         cam.seq++;
+         cam.state = BAMBUDDY_CAM_LIVE;
+         cam.message[0] = 0;
+@@ -695,7 +695,7 @@
+         if (!keep) {
+             free(cam.jpeg);
+             cam.jpeg = NULL;
+-            cam.len = 0;
++            cam.capacity = cam.len = 0;
+         }
+         cam.state = keep ? BAMBUDDY_CAM_LIVE : BAMBUDDY_CAM_ERROR;
+         snprintf(cam.message, sizeof(cam.message), "%s", why);
+@@ -1352,24 +1352,51 @@
+     return state;
+ }
+ 
+-bool bambuddy_camera_read_frame(uint8_t *jpeg, size_t capacity, size_t *len, uint32_t *seq)
+-{
+-    if (len) *len = 0;
+-    if (!lock || !len || !seq) return false;
+-    locked();
+-    bool fresh = cam.jpeg && cam.seq != *seq;
+-    if (fresh) *len = cam.len;
+-    fresh = fresh && jpeg && cam.len <= capacity;
+-    if (fresh) {
+-        memcpy(jpeg, cam.jpeg, cam.len);
+-        *seq = cam.seq;
+-        /* The UI now owns a stable copy. Do not retain a third full JPEG. */
+-        if (cam.running) {
+-            free(cam.jpeg);
+-            cam.jpeg = NULL;
+-            cam.len = 0;
+-        }
+-    }
+-    unlocked();
+-    return fresh;
+-}
++bool bambuddy_camera_take(uint8_t **jpeg, size_t *capacity, size_t *len, uint32_t *seq)
++{
++    if (!lock || !jpeg || !capacity || !len || !seq) return false;
++    locked();
++    if (!cam.jpeg || !cam.len || cam.seq == *seq || cam.state != BAMBUDDY_CAM_LIVE) {
++        unlocked();
++        return false;
++    }
++    uint8_t *old = *jpeg;
++    size_t old_capacity = *capacity;
++    *jpeg = cam.jpeg;
++    *capacity = cam.capacity;
++    *len = cam.len;
++    *seq = cam.seq;
++    cam.jpeg = cam.running ? old : NULL;
++    cam.capacity = cam.running ? old_capacity : 0;
++    cam.len = 0;
++    bool recycle = cam.running;
++    unlocked();
++    if (!recycle) free(old);
++    return true;
++}
++
++void bambuddy_camera_diagnostics(const char *model)
++{
++    if (!lock) return;
++    int id = -1;
++    unsigned matches = 0;
++    locked();
++    if (model && (!strcmp(model,"H3C") || !strcmp(model,"X2D"))) {
++        for (unsigned i = 0; i < view.printer_count; ++i) {
++            if (!strcasecmp(printers[i].model,model)) {
++                id=printers[i].id;
++                ++matches;
++            }
++        }
++    }
++    int current = view.printer_id;
++    unsigned seq = cam.seq;
++    bool running = cam.running;
++    unlocked();
++    if (model) {
++        bool ok = matches == 1 && (id == current || bambuddy_select_printer(id));
++        printf("[R7] select=%d\n",ok);
++    } else {
++        printf("[R7] rx=%u running=%d\n",seq,running);
++    }
++}
+--- a/bambu_panel/bambu/src/worker.inc
++++ b/bambu_panel/bambu/src/worker.inc
+@@ -20,18 +20,22 @@
+     unlocked();
+     return stop;
+ }
+-static void stream_publish(void *ctx,uint8_t *jpeg,size_t len)
++static void stream_publish(void *ctx,uint8_t **jpeg,size_t *capacity,size_t len)
+ {
+     stream_job_t *job = ctx;
+     TickType_t now = xTaskGetTickCount();
+     locked();
+     if (!stream_current_locked(job)) {
+         unlocked();
+-        free(jpeg);
+         return;
+     }
+-    free(cam.jpeg);
+-    cam.jpeg = jpeg;
++    /* Hand over the completed frame and reclaim the previous slot. */
++    uint8_t *old = cam.jpeg;
++    size_t old_capacity = cam.capacity;
++    cam.jpeg = *jpeg;
++    cam.capacity = *capacity;
++    *jpeg = old;
++    *capacity = old_capacity;
+     cam.len = len;
+     cam.seq++;
+     cam.state = BAMBUDDY_CAM_LIVE;
+@@ -42,7 +46,7 @@
+     unsigned ms = (now-job->last)*portTICK_PERIOD_MS;
+     job->last = now;
+     job->frames++;
+-    if (job->frames==1 || job->frames%10==0 || ms>1500)
++    if (job->frames==1 || job->frames%40==0 || ms>1500)
+         printf("[mjpeg] frames=%u gap_ms=%u bytes=%u free=%u\n",job->frames,ms,
+                (unsigned)len,(unsigned)xPortGetFreeHeapSize());
+ }
+@@ -62,7 +66,7 @@
+         snprintf(cam.message,sizeof(cam.message),"相机重连中…");
+         free(cam.jpeg);
+         cam.jpeg = NULL;
+-        cam.len = 0;
++        cam.capacity = cam.len = 0;
+     }
+     cam.running = false;
+     unlocked();
+@@ -93,7 +97,7 @@
+     job->generation = generation;
+     strcpy(job->url,cfg.url);
+     strcpy(job->key,cfg.key);
+-    snprintf(job->path,sizeof(job->path),"/api/v1/printers/%d/camera/stream?fps=2%s%s",
++    snprintf(job->path,sizeof(job->path),"/api/v1/printers/%d/camera/stream?fps=10%s%s",
+              cfg.printer_id,token ? "&token=" : "",token ? cam_token : "");
+     locked();
+     bool wanted = stream_current_locked(job);
+--- a/bambu_panel/port/app_jpeg_f101.c
++++ b/bambu_panel/port/app_jpeg_f101.c
+@@ -165,15 +165,30 @@
+     }
+     stage = "input";
+     size_t vbv=(len+2047)&~1023u;
+-    if(vbv>s_input_bytes){
+-        if(s_input)hal_free_align(s_input);
+-        s_input=hal_malloc_align(vbv,1024);s_input_bytes=0;
+-        if(!s_input){error=ESP_ERR_NO_MEM;goto done;}s_input_bytes=vbv;
+-    }
+-    memcpy(s_input,input,len);memset(s_input+len,0,vbv-len);
++    /* The VE mutex protects both ranges. Keep the borrowed tail local:
++     * s_input always owns an independent allocation, including on resize. */
++    size_t offset=(bytes+4095u)&~(size_t)4095u;
++    uint8_t *bitstream;
++    if (s_yuv==s_camera_workspace && offset<=CAMERA_WORKSPACE_BYTES &&
++        vbv<=CAMERA_WORKSPACE_BYTES-offset) {
++        bitstream=s_camera_workspace+offset;
++    } else {
++        if (vbv>s_input_bytes) {
++            if (s_input) hal_free_align(s_input);
++            s_input_bytes=(vbv+32767u)&~(size_t)32767u;
++            s_input=hal_malloc_align(s_input_bytes,1024);
++            if (!s_input && s_input_bytes!=vbv) {
++                s_input_bytes=vbv;
++                s_input=hal_malloc_align(vbv,1024);
++            }
++            if (!s_input) { s_input_bytes=0; error=ESP_ERR_NO_MEM; goto done; }
++        }
++        bitstream=s_input;
++    }
++    memcpy(bitstream,input,len);memset(bitstream+len,0,vbv-len);
+     /* Eliminate dirty CPU cache lines before VE owns the output surface. */
+     hal_dcache_clean_invalidate((unsigned long)s_yuv,s_yuv_bytes);
+-    JpegDecCdx info={.jpegData=s_input,.jpegData_len=len,.pic_width=w,.pic_height=h,
++    JpegDecCdx info={.jpegData=bitstream,.jpegData_len=len,.pic_width=w,.pic_height=h,
+         .yuv_buf=(unsigned long)s_yuv,.y_buf=(unsigned long)s_yuv,
+         .u_buf=(unsigned long)s_yuv+ysize,.v_buf=(unsigned long)s_yuv+ysize+ysize/4,
+         .yuv_buf_size=bytes,.convert_format=0};
+--- a/bambu_panel/port/bambu_https.h
++++ b/bambu_panel/port/bambu_https.h
+@@ -5,7 +5,7 @@
+ #include <stdint.h>
+ 
+ int bambu_mjpeg(const char *, const char *, const char *, size_t,
+-                bool (*)(void *), void *, void (*)(void *,uint8_t *,size_t));
++                bool (*)(void *), void *, void (*)(void *,uint8_t **,size_t *,size_t));
+ #include "esp_err.h"
+ 
+ typedef struct {
+--- a/bambu_panel/port/bambu_jpeg_pixels.h
++++ b/bambu_panel/port/bambu_jpeg_pixels.h
+@@ -24,6 +24,23 @@
+                                    const uint8_t *y,const uint8_t *uv,
+                                    uint32_t stride,uint32_t width,uint32_t height)
+ {
++    /* 1080p previews sample every fourth pixel. Eight output pixels
++     * fit in one MB32 row, including the partial tile of a 1680px frame. */
++    if (width == dw*4 && height == dh*4) {
++        for (uint32_t row=0; row<dh; row++) {
++            const uint8_t *yp=y+(size_t)(row/8)*stride*32+(row%8)*128;
++            const uint8_t *cp=uv+(size_t)(row/16)*stride*32+(row%16)*64;
++            for (uint32_t col=0; col<dw; col+=8) {
++                size_t tile=(col/8)*1024;
++                uint32_t n=dw-col < 8 ? dw-col : 8;
++                for (uint32_t x=0; x<n; x++) {
++                    size_t off=tile+x*4;
++                    *out++=jpeg_rgb565(yp[off],cp[off],cp[off+1]);
++                }
++            }
++        }
++        return;
++    }
+     for(uint32_t row=0;row<dh;++row){
+         uint32_t sy=(uint64_t)row*height/dh;
+         for(uint32_t col=0;col<dw;++col)
+--- a/ksdiy_bambu_ctl.c
++++ b/ksdiy_bambu_ctl.c
+@@ -10,6 +10,8 @@
+ #include "bambu_discovery.h"
+ #include "bambu_ftp.h"
+ #include "bambu_camera.h"
++#include "bambuddy.h"
++extern void r7_preview_stats(void);
+ #include "bambu_profile.h"
+ #include "bambu_cJSON.h"
+ #include "ui_dispatch.h"
+@@ -79,7 +81,13 @@
+                cloud.catalog_revision, cloud.busy, cloud.message);
+         return 0;
+     }
++    if(argc==3 && !strcmp(argv[1],"camera_model")){
++        bambuddy_camera_diagnostics(argv[2]);
++        return 0;
++    }
+     if(argc==2 && !strcmp(argv[1],"status")){
++        bambuddy_camera_diagnostics(NULL);
++        r7_preview_stats();
+         app_jpeg_dec_debug_status();
+         bambu_svc_snapshot_t s;bambu_service_snapshot(&s);
+         bambu_cam_state_t cam;char message[96];bambu_camera_get_status(&cam,message,sizeof(message));
+--- a/mihome_panel/port/stream.inc
++++ b/mihome_panel/port/stream.inc
+@@ -17,7 +17,7 @@
+ }
+ 
+ int bambu_mjpeg(const char *url, const char *path, const char *key, size_t limit,
+-                bool (*cancel)(void *), void *ctx, void (*publish)(void *,uint8_t *,size_t))
++                bool (*cancel)(void *), void *ctx, void (*publish)(void *,uint8_t **,size_t *,size_t))
+ {
+     char host[96], prefix[128];
+     bool secure;
+@@ -30,6 +30,8 @@
+     response_t *resp = calloc(1, sizeof(*resp));
+     char *buf = malloc(URL_LIMIT);
+     uint8_t *jpeg = NULL;
++    size_t capacity = 0;
++    unsigned misses = 0;
+     if (!tls || !in || !resp || !buf) goto done;
+     const esp_tls_cfg_t config = {.timeout_ms=6000, .plain_tcp=!secure,
+                                   .cancelled=cancel, .cancel_arg=ctx};
+@@ -51,12 +53,33 @@
+         size_t len;
+         result = ESP_ERR_INVALID_RESPONSE;
+         if (!mjpeg_part(&reader,limit,&len)) break;
+-        jpeg = malloc(len);
+-        if (!jpeg) { result = ESP_ERR_NO_MEM; break; }
++        if (capacity < len) {
++            free(jpeg);
++            /* Leave room for scene variation without growing all three slots repeatedly. */
++            capacity = (len+8192u+32767u) & ~(size_t)32767;
++            if (capacity > limit) capacity = limit;
++            jpeg = malloc(capacity);
++            if (!jpeg && capacity != len) {
++                capacity = len;
++                jpeg = malloc(capacity);
++            }
++            if (!jpeg) {
++                capacity = 0;
++                if (++misses >= 3) { result = ESP_ERR_NO_MEM; break; }
++                /* Drain a transient oversized frame within the existing deadline. */
++                printf("[mjpeg] skipped bytes=%u (memory)\n",(unsigned)len);
++                while (len) {
++                    size_t part = len < URL_LIMIT ? len : URL_LIMIT;
++                    if (!mjpeg_take(&reader,buf,part)) goto done;
++                    len -= part;
++                }
++                continue;
++            }
++        }
++        misses = 0;
+         if (!mjpeg_take(&reader,jpeg,len) || jpeg[0]!=255 || jpeg[1]!=216 ||
+             jpeg[len-2]!=255 || jpeg[len-1]!=217) break;
+-        publish(ctx,jpeg,len);
+-        jpeg = NULL;
++        publish(ctx,&jpeg,&capacity,len);
+         in->deadline = esp_timer_get_time() + 4500000LL;
+     }
+     if (in->error) result = in->error;

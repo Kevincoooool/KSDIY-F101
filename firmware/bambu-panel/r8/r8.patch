@@ -1,0 +1,409 @@
+--- a/bambu_panel/Common/bambu_preview.c
++++ b/bambu_panel/Common/bambu_preview.c
+@@ -22,6 +22,9 @@
+     bool explicit_config;
+     uint32_t token;
+     bool out_of_memory;
++    int target;
++    uint32_t last_render;
++    bool received;
+     unsigned remote_ms;     /* nonzero: frames come from Bambuddy snapshots at this pace */
+ } preview_t;
+ 
+@@ -226,8 +229,19 @@
+ 
+ void bambu_preview_open_remote(lv_obj_t *image, unsigned interval_ms)
+ {
++    bambu_preview_open_target(image,interval_ms,-1);
++}
++
++bool bambu_preview_stalled(lv_obj_t *image, int target)
++{
++    return preview.image == image && preview.remote_ms && preview.target == target &&
++           lv_tick_elaps(preview.last_render) > (preview.received ? 6500u : 10000u);
++}
++
++void bambu_preview_open_target(lv_obj_t *image, unsigned interval_ms, int target)
++{
+     if (standby_active || !image || !interval_ms) return;
+-    if (preview.image == image && preview.remote_ms) {
++    if (preview.image == image && preview.remote_ms && preview.target == target) {
+         preview.remote_ms = interval_ms;
+         return;
+     }
+@@ -238,6 +252,9 @@
+     release_image();
+     preview.image = image;
+     lv_obj_add_flag(image, LV_OBJ_FLAG_HIDDEN);
++    preview.received = false;
++    preview.target = target;
++    preview.last_render = lv_tick_get();
+     preview.remote_ms = interval_ms;
+     /* A LAN stream left over from the previous page has no printer to talk to now. */
+     /* A pending LAN start may not have published stream_started yet. */
+@@ -247,7 +264,7 @@
+         taskEXIT_CRITICAL();
+         if (stop) queue_operation(false);
+     }
+-    bambuddy_camera_watch(interval_ms);
++    bambuddy_camera_target(interval_ms,target);
+ }
+ 
+ void bambu_preview_release_idle(void)
+@@ -318,6 +335,8 @@
+     d->data = rgb;
+     d->data_size = width * height * 2;
+     lv_image_set_src(preview.image, d);
++    preview.last_render = lv_tick_get();
++    preview.received = true;
+     submitted++;
+     lv_obj_invalidate(preview.image);
+ }
+@@ -345,7 +364,7 @@
+ static bool update_remote(lv_obj_t *image, bambu_cam_state_t *state,
+                           char *message, size_t message_size)
+ {
+-    bambuddy_camera_watch(preview.remote_ms);   /* renews the lease */
++    bambuddy_camera_target(preview.remote_ms,preview.target);   /* renews the lease */
+     char why[64];
+     const bambuddy_cam_t remote = bambuddy_camera_status(why, sizeof(why));
+     if (remote == BAMBUDDY_CAM_LOADING) {
+--- a/bambu_panel/Common/bambu_preview.h
++++ b/bambu_panel/Common/bambu_preview.h
+@@ -7,6 +7,8 @@
+ void bambu_preview_open(lv_obj_t *image, const bambu_lan_config_t *config);
+ /* Same image, fed by Bambuddy snapshots (remote mode); interval_ms paces the refetch.
+  * bambu_preview_update() then reports STREAMING with a frame, plus a message when it is stale. */
++bool bambu_preview_stalled(lv_obj_t *image, int target);
++void bambu_preview_open_target(lv_obj_t *image, unsigned interval_ms, int target);
+ void bambu_preview_open_remote(lv_obj_t *image, unsigned interval_ms);
+ /* LVGL context: release the camera while the display sleeps. */
+ void bambu_preview_set_standby(bool standby);
+--- a/bambu_panel/Common/ui_bambu.c
++++ b/bambu_panel/Common/ui_bambu.c
+@@ -43,7 +43,7 @@
+            !strcasecmp(serial, snap->serial);
+ }
+ 
+-static bool selected_matches(const char *serial)
++bool ui_bambu_selected_matches(const char *serial)
+ {
+     bambu_cloud_view_t cloud;
+     bambu_cloud_device_t selected;
+@@ -59,7 +59,7 @@
+         return out->serial[0] && out->printer_ip[0] && out->access_code[0];
+     }
+ 
+-    if (!selected_matches(serial)) return false;
++    if (!ui_bambu_selected_matches(serial)) return false;
+     /* A LAN connection entered for the selected cloud printer exists only
+        in the service. Prefer it to an older cloud or saved access code. */
+     if (bambu_service_copy_lan_config(out) == ESP_OK && !strcasecmp(serial, out->serial) &&
+@@ -93,7 +93,7 @@
+     bool current = cloud_media && request->generation == media_generation;
+     media_request = NULL;
+     if (current) {
+-        if (selected_matches(request->cfg.serial)) {
++        if (ui_bambu_selected_matches(request->cfg.serial)) {
+             strlcpy(media_serial, request->cfg.serial, sizeof(media_serial));
+             media_ready = request->cfg.printer_ip[0] != '\0';
+             if (media_ready) bambu_cloud_set_media(&request->cfg);
+--- a/bambu_panel/Common/ui_bambu.h
++++ b/bambu_panel/Common/ui_bambu.h
+@@ -26,6 +26,7 @@
+ void ui_bambu_retry_media(void);
+ /* Checks the current synchronized LAN device against an explicitly selected serial. */
+ bool ui_bambu_lan_matches(const char *serial, const bambu_svc_snapshot_t *snap);
++bool ui_bambu_selected_matches(const char *serial);
+ bool ui_bambu_copy_media_config(const char *cloud_serial, bambu_lan_config_t *out);
+ 
+ void ui_bambu_update_label(lv_obj_t *label, const char *text);
+--- a/bambu_panel/Pages/Job/Job.c
++++ b/bambu_panel/Pages/Job/Job.c
+@@ -32,6 +32,7 @@
+     JobView_t view;
+     lv_timer_t *timer;
+     char camera_message[96];
++    bool direct_only;
+ 
+     bambu_job_cover_t *job_cover;
+ } job_presenter_t;
+@@ -63,10 +64,22 @@
+     const size_t message_size = sizeof(s_job.camera_message);
+     uint32_t interval = 600;
+     bool configure = false;
+-    if (JobModel_IsRemote(serial)) {
++    /* Only route the preview. All commands stay bound to the cloud selection. */
++    int target = -1;
++    if (!s_job.direct_only && serial && *serial && ui_bambu_selected_matches(serial)) {
++        target = bambuddy_camera_match(serial);
++        if (target >= 0 && bambu_preview_stalled(s_job.view.img_cam,target) &&
++            !ui_bambu_media_is_resolving() && ui_bambu_copy_media_config(serial,&cfg)) {
++            /* Cancel the old subscription before allocating a local decoder. */
++            s_job.direct_only = true;
++            target = -1;
++            printf("[R8] stalled preview, switching to LAN\n");
++        }
++    }
++    if (target >= 0 || JobModel_IsRemote(serial)) {
+         /* The stream worker replaces the pending frame while touch owns the UI. */
+         bambu_cam_state_t state;
+-        bambu_preview_open_remote(s_job.view.img_cam, JOB_REMOTE_CAMERA_MS);
++        bambu_preview_open_target(s_job.view.img_cam, JOB_REMOTE_CAMERA_MS, target);
+         bool visible = bambu_preview_update(s_job.view.img_cam, &state, message, message_size);
+         if (visible && !message[0]) strlcpy(message, "远程画面", message_size);   /* the title names Bambuddy */
+         interval = visible ? 45 : 90;
+@@ -338,6 +351,7 @@
+     (void)user_data;
+     if (!ui_screen_is_landscape()) bambu_scroll_resume(s_job.view.root);
+     if (s_job.timer) {
++        s_job.direct_only = false;
+         r7_preview_resume();
+         lv_timer_resume(s_job.timer);
+         lv_timer_set_period(s_job.timer, 120);
+--- a/bambu_panel/bambu/include/bambuddy.h
++++ b/bambu_panel/bambu/include/bambuddy.h
+@@ -154,6 +154,9 @@
+  * interval_ms after the previous frame while a page keeps calling this. A page that stops
+  * calling for a few seconds stops the fetches; 0 stops at once and frees the frame. */
+ void bambuddy_camera_watch(unsigned interval_ms);
++/* An explicit target controls only this preview, never printer commands. */
++int bambuddy_camera_match(const char *serial);
++void bambuddy_camera_target(unsigned interval_ms, int target);
+ /* message: why there is no picture, or why the shown frame is stale ("" when fresh). */
+ bambuddy_cam_t bambuddy_camera_status(char *message, size_t cap);
+ /* Exchange malloc-owned buffers. No network thread may write the UI snapshot. */
+--- a/bambu_panel/bambu/src/bambu_camera.c
++++ b/bambu_panel/bambu/src/bambu_camera.c
+@@ -285,7 +285,7 @@
+ 
+ #endif
+ 
+-    tls_cfg.timeout_ms = CAM_TLS_TIMEOUT_MS;
++    tls_cfg.timeout_ms = sess->rtsp ? 3000 : CAM_TLS_TIMEOUT_MS;
+     tls_cfg.cancelled = camera_cancelled;
+     tls_cfg.cancel_arg = sess;
+     if (sess->expected_serial[0]) tls_cfg.printer_serial = sess->expected_serial;
+@@ -422,7 +422,7 @@
+     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+     cam_sess_t sess = *(const cam_sess_t *)arg;
+ 
+-    unsigned backoff_ms = 2000;
++    unsigned backoff_ms = sess.rtsp ? 500 : 2000;
+ 
+ 
+ 
+@@ -452,7 +452,7 @@
+ 
+         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(backoff_ms));
+ 
+-        if (backoff_ms < 8000) {
++        if (backoff_ms < (sess.rtsp ? 2500u : 8000u)) {
+ 
+             backoff_ms += 1000;
+ 
+--- a/bambu_panel/bambu/src/bambuddy.c
++++ b/bambu_panel/bambu/src/bambuddy.c
+@@ -72,6 +72,7 @@
+ static bool detail_loading;
+ 
+ static struct {
++    int target; /* negative selects the ordinary Bambuddy view */
+     unsigned interval_ms;      /* 0 = nobody watching */
+     TickType_t lease;          /* last bambuddy_camera_watch() */
+     uint8_t *jpeg;
+@@ -782,12 +783,12 @@
+ 
+ #include "worker.inc"
+ 
+-static void fetch_snapshot(uint32_t generation)
++static void fetch_snapshot(uint32_t generation, int target)
+ {
+     uint8_t *jpeg;
+     size_t len;
+     char why[64] = "";
+-    const bool ok = snapshot_fetch(cfg.printer_id, 6500, &jpeg, &len, why, sizeof(why));
++    const bool ok = snapshot_fetch(target, 6500, &jpeg, &len, why, sizeof(why));
+     camera_publish(generation, ok, why, jpeg, len);
+ }
+ 
+@@ -908,6 +909,7 @@
+     }
+     interval = cam.interval_ms;
+     bool busy = cam.running;
++    int target = cam.target >= 0 ? cam.target : cfg.printer_id;
+     bool stream = interval && interval <= 1500 && cam.failures < 2;
+     uint32_t generation = cam.generation;
+     if (cam.renew) {
+@@ -915,10 +917,10 @@
+         wipe(cam_token,sizeof(cam_token));
+     }
+     unlocked();
+-    if (!interval || cfg.printer_id < 0 || busy) return;
+-    if (stream && stream_start(generation)) return;
++    if (!interval || target < 0 || busy) return;
++    if (stream && stream_start(generation,target)) return;
+     if (cam_done_at && now - cam_done_at < pdMS_TO_TICKS(interval)) return;
+-    fetch_snapshot(generation);
++    fetch_snapshot(generation,target);
+     cam_done_at = xTaskGetTickCount();
+ }
+ 
+@@ -1083,7 +1085,10 @@
+             continue;
+         }
+         command_t c;
+-        if (xQueueReceive(commands, &c, pdMS_TO_TICKS(500)) == pdTRUE) {
++        locked();
++        bool retry = cam.interval_ms && cam.interval_ms <= 1500 && !cam.running;
++        unlocked();
++        if (xQueueReceive(commands, &c, pdMS_TO_TICKS(retry ? 100 : 500)) == pdTRUE) {
+             locked(); background_idle = false; view.busy = true; unlocked();
+             handle(&c);
+             locked(); view.busy = false; unlocked();
+@@ -1098,6 +1103,17 @@
+         }
+         locked(); background_idle = false; unlocked();
+         if (!cfg.url[0] || !HAL_WiFi_IsConnected()) { identified = false; continue; }
++        /* During a cloud preview the cloud service owns status updates.
++         * Never parse another HTTPS trust chain on top of the video buffers. */
++        locked();
++        bool dedicated = cam.interval_ms && cam.target >= 0;
++        bool streaming = cam.running;
++        unlocked();
++        if (dedicated || streaming) {
++            bambu_http_drop_idle();
++            camera_step();
++            continue;
++        }
+         TickType_t now = xTaskGetTickCount();
+         if (!identified) {
+             /* Saved server: identify once per link-up, then poll; back off after failures. */
+@@ -1265,11 +1281,39 @@
+     return post(&c);
+ }
+ 
++static int unique_camera(const bambuddy_printer_t *list,unsigned count,const char *serial)
++{
++    if (!serial || !*serial || strlen(serial) >= sizeof(list->serial)) return -1;
++    int id = -1;
++    for (unsigned i=0; i<count; ++i) {
++        if (strcasecmp(list[i].serial,serial)) continue;
++        if (id >= 0) return -1;
++        id = list[i].id;
++    }
++    return id;
++}
++
++int bambuddy_camera_match(const char *serial)
++{
++    if (!lock) return -1;
++    locked();
++    int id = view.configured && view.link == BAMBUDDY_ONLINE ?
++             unique_camera(printers,view.printer_count,serial) : -1;
++    unlocked();
++    return id;
++}
++
+ void bambuddy_camera_watch(unsigned interval_ms)
+ {
++    bambuddy_camera_target(interval_ms,-1);
++}
++
++void bambuddy_camera_target(unsigned interval_ms,int target)
++{
+     if (!lock) return;
+     locked();
+-    if (cam.interval_ms != interval_ms) {
++    if (cam.interval_ms != interval_ms || cam.target != target) {
++        cam.target = target;
+         cam.interval_ms = interval_ms;
+         camera_reset_locked();
+     }
+@@ -1411,11 +1455,13 @@
+     int current = view.printer_id;
+     unsigned seq = cam.seq;
+     bool running = cam.running;
++    bool matched = cam.interval_ms && cam.target >= 0;
+     unlocked();
+     if (model) {
+         bool ok = matches == 1 && (id == current || bambuddy_select_printer(id));
+         printf("[R7] select=%d\n",ok);
+     } else {
++        printf("[R8] matched=%d\n",matched);
+         printf("[R7] rx=%u running=%d\n",seq,running);
+     }
+ }
+--- a/bambu_panel/bambu/src/panel_rtsp.c
++++ b/bambu_panel/bambu/src/panel_rtsp.c
+@@ -357,7 +357,7 @@
+         if(!hdr[1] && rtp(c,c->pkt,n))return -7;
+         uint32_t now=c->io->millis();
+         if(now-c->last_frame>15000)return -9;
+-        if(now-last>=20000){
++        if(now-last>=7000){
+             if(request(c,"OPTIONS",c->uri,""))return -6;
+             last=now;
+         }
+--- a/bambu_panel/bambu/src/worker.inc
++++ b/bambu_panel/bambu/src/worker.inc
+@@ -59,7 +59,7 @@
+     locked();
+     bool expected = !stream_current_locked(job);
+     if (!expected) {
+-        cam.failures++;
++        cam.failures = job->frames ? 0 : cam.failures + 1;
+         if (rc == -404 || rc == -405) cam.failures = 2;
+         if (rc == -401 || rc == -403) cam.renew = true;
+         cam.state = BAMBUDDY_CAM_LOADING;
+@@ -78,7 +78,7 @@
+ 
+ /* Called only from the REST worker. Discard an obsolete token result if the
+  * page closed during the request. Two failed starts use snapshots this visit. */
+-static bool stream_start(uint32_t generation)
++static bool stream_start(uint32_t generation,int target)
+ {
+     char why[64]="";
+     int token = camera_token(why,sizeof(why));
+@@ -92,13 +92,14 @@
+         unlocked();
+         return true;
+     }
++    bambu_http_drop_idle();
+     stream_job_t *job = calloc(1,sizeof(*job));
+     if (!job) return false;
+     job->generation = generation;
+     strcpy(job->url,cfg.url);
+     strcpy(job->key,cfg.key);
+     snprintf(job->path,sizeof(job->path),"/api/v1/printers/%d/camera/stream?fps=10%s%s",
+-             cfg.printer_id,token ? "&token=" : "",token ? cam_token : "");
++             target,token ? "&token=" : "",token ? cam_token : "");
+     locked();
+     bool wanted = stream_current_locked(job);
+     if (wanted) cam.running = true;
+--- a/mihome_panel/port/stream.inc
++++ b/mihome_panel/port/stream.inc
+@@ -33,12 +33,12 @@
+     size_t capacity = 0;
+     unsigned misses = 0;
+     if (!tls || !in || !resp || !buf) goto done;
+-    const esp_tls_cfg_t config = {.timeout_ms=6000, .plain_tcp=!secure,
++    const esp_tls_cfg_t config = {.timeout_ms=3500, .plain_tcp=!secure,
+                                   .cancelled=cancel, .cancel_arg=ctx};
+     result = ESP_FAIL;
+     if (esp_tls_conn_new_sync(host, strlen(host), port, &config, tls) != 1) goto done;
+     in->tls = tls;
+-    in->deadline = esp_timer_get_time() + 8000000LL;
++    in->deadline = esp_timer_get_time() + 4500000LL;
+     int n = snprintf(buf, URL_LIMIT, "GET %s%s HTTP/1.1\r\nHost: %s:%d\r\n"
+         "Accept: multipart/x-mixed-replace\r\nAccept-Encoding: identity\r\n"
+         "Connection: close\r\n%s%s%s\r\n", prefix, path, host, port,
+@@ -80,7 +80,7 @@
+         if (!mjpeg_take(&reader,jpeg,len) || jpeg[0]!=255 || jpeg[1]!=216 ||
+             jpeg[len-2]!=255 || jpeg[len-1]!=217) break;
+         publish(ctx,&jpeg,&capacity,len);
+-        in->deadline = esp_timer_get_time() + 4500000LL;
++        in->deadline = esp_timer_get_time() + 2200000LL;
+     }
+     if (in->error) result = in->error;
+ done:
