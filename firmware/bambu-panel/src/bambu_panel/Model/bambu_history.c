@@ -11,6 +11,7 @@ static SemaphoreHandle_t lock;
 static uint32_t revision;
 static bool tracking,dirty;
 static bambu_history_entry_t current;
+static char current_serial[sizeof(((bambu_svc_snapshot_t *)0)->serial)];
 void bambu_history_init(void)
 {
     if(lock)return;
@@ -28,6 +29,10 @@ void bambu_history_observe(const bambu_svc_snapshot_t *s,uint32_t now)
 {
     if(!lock||!s)return;
     xSemaphoreTake(lock,portMAX_DELAY);
+    if (s->serial[0] && strcmp(current_serial, s->serial)) {
+        tracking = false;
+        strlcpy(current_serial, s->serial, sizeof(current_serial));
+    }
     if(s->connected&&s->printer.has_data){
         const bambu_status_t *p=&s->printer;
         bool active=p->state==BAMBU_PRINT_RUNNING||p->state==BAMBU_PRINT_PREPARE||p->state==BAMBU_PRINT_PAUSED;

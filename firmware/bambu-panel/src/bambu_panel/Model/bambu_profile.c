@@ -61,6 +61,12 @@ esp_err_t bambu_profile_load(bambu_lan_config_t *out)
     }
     nvs_close(h);
     profile_normalize(out);
+    /* Older discovery kept the form default P1P or stored Other. No NVS rewrite. */
+    if (out->model == BAMBU_MODEL_P1P || out->model == BAMBU_MODEL_OTHER ||
+        bambu_model_from_serial(out->serial) == BAMBU_MODEL_P2S) {
+        bambu_model_t inferred = bambu_model_from_serial(out->serial);
+        if (inferred != BAMBU_MODEL_OTHER) out->model = inferred;
+    }
     return ESP_OK;
 }
 

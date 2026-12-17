@@ -11,6 +11,10 @@
  */
 #include "App.h"
 
+#if defined(CONFIG_COMPONENT_LITTLEFS) && defined(CONFIG_DRIVERS_SPINOR)
+#include <littlefs.h>
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,12 +44,15 @@
 #include "voice.h"
 #include "bambu_profile.h"
 #include "bambu_cloud.h"
+#include "bambuddy.h"
 #include "bambu_service.h"
 #include "ui_bambu.h"
 #include "bambu_history.h"
 #include "ui_bambu_command.h"
 
 #include "ksdiy_lvgl_port.h"
+#include "ksdiy_power_key.h"
+#include "ui_keyboard.h"
 
 static const char *TAG = "app";
 
@@ -54,7 +61,16 @@ static void app_printer_ui_tick(lv_timer_t *t)
 {
     (void)t;
     ui_bambu_commands_poll();
+    if (ksdiy_power_key_screen_asleep()) return;
     pm_refresh_printer_ui();
+
+    lv_display_t *display = lv_display_get_default();
+    uint32_t timeout = settings_screen_idle_timeout();
+    if (ui_keyboard_active()) {
+        lv_display_trigger_activity(display);
+    } else if (timeout && lv_display_get_inactive_time(display) >= timeout) {
+        ksdiy_power_key_idle_screen(true);
+    }
 }
 
 /* ──────────────────── 电源键长按（AXP2101 PEK → 电源菜单） ──────────────────── */
@@ -113,8 +129,14 @@ static void bridge_updater_task(void *arg)
                           heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
                           uptime);
 
+        /* Nothing here is visible while the screen is off. */
+        if (ksdiy_power_key_screen_asleep()) {
+            ksdiy_power_key_wait_awake(30000);
+            if (ksdiy_power_key_screen_asleep()) vTaskDelay(pdMS_TO_TICKS(2000));
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(2000));
+        }
         uptime += 2;
-        vTaskDelay(pdMS_TO_TICKS(2000));
     }
 }
 
@@ -227,7 +249,6 @@ void App_Init(void)
     i18n_register(g_app_i18n_entries, g_app_i18n_count);
     i18n_set_lang((app_lang_t)settings_get()->language);
     ui_theme_set_mode((ui_theme_mode_t)settings_get()->theme);
-    ui_theme_set_brand(lv_color_hex(0x00E676), lv_color_hex(0x00E676));
 
     ESP_LOGI(TAG, "=== %s v%s ===", APP_NAME, APP_VERSION_STR);
     ESP_LOGI(TAG, "编译时间 %s %s", __DATE__, __TIME__);
@@ -271,9 +292,17 @@ void App_Init(void)
     ui_events_init();               /* 桥事件泵（先于页面订阅，作全局兜底层） */
     ui_events_subscribe(app_wifi_evt_cb, NULL);
     ui_events_subscribe(app_pwr_evt_cb, NULL);
+#if defined(CONFIG_COMPONENT_LITTLEFS) && defined(CONFIG_DRIVERS_SPINOR)
+    if (!littlefs_is_mounted("/data")) {
+        const char *message = tr("无法读取设置，请重新上电");
+        ui_toast(message, UI_TOAST_ERROR);
+        bridge_add_log("%s", message);
+    }
+#endif
     /* Bambu 命令应答全局兜底（拒绝时任何页面都能看到） */
     bambu_service_init();
     bambu_cloud_start();
+    bambuddy_start();
     bambu_history_init();
     lv_timer_create(app_printer_ui_tick, 1000, NULL);
     ksdiy_lvgl_unlock();

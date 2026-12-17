@@ -12,6 +12,7 @@
 
 #include "bambu_cJSON.h"
 #include "esp_log.h"
+#include "ksdiy_power_key.h"
 #include "esp_timer.h"
 #include "mqtt_client.h"
 #include "freertos/FreeRTOS.h"
@@ -49,7 +50,7 @@ static bambu_status_stream_t s_stream;
 static bool s_stream_active;
 static int64_t s_last_pushall_us;
 static int64_t s_mqtt_connected_us;
-static int64_t s_last_report_rx_us;
+static int64_t s_last_status_us;  /* Protected by s_lock. */
 static bool s_warned_no_report;
 static bool s_subscribe_done;
 static bool s_sn_mismatch_logged;
@@ -89,12 +90,17 @@ static void copy_msg(const char *msg)
     s_snap.message[n] = 0;
 }
 
-static void set_state(bambu_svc_state_t st, bool connected, const char *msg)
+static void set_state(uint32_t generation, bambu_svc_state_t st, bool connected, const char *msg)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    s_snap.state = st;
-    s_snap.connected = connected;
-    copy_msg(msg);
+    if (generation == s_gen) {
+        s_snap.state = st;
+        s_snap.connected = connected;
+        if (!connected) s_last_status_us = 0;
+        /* A failed reopen ends the refresh: the printer is really unreachable now. */
+        if (st != BAMBU_SVC_CONNECTING) s_snap.resuming = false;
+        copy_msg(msg);
+    }
     xSemaphoreGive(s_lock);
 }
 
@@ -159,22 +165,73 @@ static bool sd_print_ready(uint32_t generation)
             s_snap.printer.state == BAMBU_PRINT_FAILED);
 }
 
+static bool job_command_allowed(const char *command)
+{
+    if (!command) return true;
+    bambu_print_state_t state = s_snap.printer.state;
+    if (!strcmp(command, "pause")) return state == BAMBU_PRINT_RUNNING;
+    if (!strcmp(command, "resume")) return state == BAMBU_PRINT_PAUSED;
+    if (!strcmp(command, "stop"))
+        return state == BAMBU_PRINT_RUNNING || state == BAMBU_PRINT_PAUSED || state == BAMBU_PRINT_PREPARE;
+    if (!strcmp(command, "print_speed"))
+        return state == BAMBU_PRINT_RUNNING || state == BAMBU_PRINT_PAUSED;
+    return true;
+}
+
+/* Local user acknowledgement only. The printer enforces actual permissions. */
+static uint32_t control_session;
+static bool mode_confirmed;
+static void new_control_session(void)
+{
+    if (!++control_session) ++control_session;
+    mode_confirmed = false;
+}
+
+static esp_err_t control_policy_locked(void)
+{
+    if (s_snap.printer.mqtt_verify_failed) return BAMBU_ERR_MQTT_REJECTED;
+    if (s_cfg.model != BAMBU_MODEL_P2S) return ESP_OK;
+    return mode_confirmed ? ESP_OK : BAMBU_ERR_CONFIRM_MODE;
+}
+
+uint32_t bambu_control_session(void)
+{
+    if (!s_lock) return 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    uint32_t id = s_gen == s_active_gen && s_snap.connected &&
+        control_policy_locked() == BAMBU_ERR_CONFIRM_MODE ? control_session : 0;
+    xSemaphoreGive(s_lock);
+    return id;
+}
+
+bool bambu_confirm_mode(uint32_t session)
+{
+    if (!s_lock || !session) return false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool ok = s_gen == s_active_gen && s_snap.connected && session == control_session &&
+              control_policy_locked() == BAMBU_ERR_CONFIRM_MODE;
+    if (ok) mode_confirmed = true;
+    xSemaphoreGive(s_lock);
+    return ok;
+}
+
 static int transport_publish(const char *json, bool require_synced,
-                             const uint32_t *print_generation)
+                             const uint32_t *print_generation, const char *print_command)
 {
     if(!json || !s_transport_lock)return -1;
     xSemaphoreTake(s_transport_lock,portMAX_DELAY);
     xSemaphoreTake(s_lock,portMAX_DELAY);
     int id=-1;
     if(s_mqtt && s_cfg.serial[0] && s_requested_running && s_gen==s_active_gen &&
-       (!require_synced || s_snap.connected) &&
-       (!print_generation || sd_print_ready(*print_generation))){
+       (!require_synced || (s_snap.connected && control_policy_locked() == ESP_OK)) &&
+       (!print_generation || sd_print_ready(*print_generation)) &&
+       job_command_allowed(print_command)){
         char topic[80];snprintf(topic,sizeof(topic),"device/%s/request",s_cfg.serial);
         id=esp_mqtt_client_publish(s_mqtt,topic,json,0,0,0);
     }
     xSemaphoreGive(s_lock);xSemaphoreGive(s_transport_lock);return id;
 }
-static int publish_request_json(const char *json){return transport_publish(json, false, NULL);}
+static int publish_request_json(const char *json){return transport_publish(json, false, NULL, NULL);}
 
 static void trim_inplace(char *s)
 {
@@ -309,6 +366,10 @@ static esp_err_t publish_section(const char *section, cJSON *body,
         cJSON_Delete(body);
         return ESP_ERR_INVALID_STATE;
     }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    esp_err_t policy = control_policy_locked();
+    xSemaphoreGive(s_lock);
+    if (policy != ESP_OK) { cJSON_Delete(body); return policy; }
     uint32_t id = reserve_sequence();
     char seq[16];
     snprintf(seq, sizeof(seq), "%lu", (unsigned long)id);
@@ -329,7 +390,7 @@ static esp_err_t publish_section(const char *section, cJSON *body,
     }
     ack_begin(id,section,command);
     esp_err_t err = ESP_OK;
-    if (transport_publish(json, true, print_generation) < 0) {
+    if (transport_publish(json, true, print_generation, !strcmp(section, "print") ? command : NULL) < 0) {
         err = ESP_FAIL;
         ack_record(id,section,command,false,"not_sent");
     } else {
@@ -372,6 +433,10 @@ static bool model_is_core_xy(bambu_model_t model)
     switch (model) {
     case BAMBU_MODEL_P1P:
     case BAMBU_MODEL_P1S:
+    case BAMBU_MODEL_P2S:
+    case BAMBU_MODEL_X2D:
+    case BAMBU_MODEL_H3C:
+    case BAMBU_MODEL_P3C:
     case BAMBU_MODEL_X1:
     case BAMBU_MODEL_X1C:
     case BAMBU_MODEL_X1E:
@@ -469,8 +534,16 @@ static void merge_report_payload(const char *data, int len, int total_in, int of
         static bool s_logged_sync;
         xSemaphoreTake(s_lock, portMAX_DELAY);
         if(report_generation!=s_gen || report_generation!=s_active_gen){xSemaphoreGive(s_lock);s_stream_active=false;s_asm_len=0;return;}
+        if (merged.mqtt_verify_failed && !s_snap.printer.mqtt_verify_failed)
+            new_control_session();
         s_snap.printer = merged;
-        if(merged.has_data){s_snap.connected=true;s_snap.state=BAMBU_SVC_CONNECTED;copy_msg("实时状态已更新");}
+        if (merged.has_data) {
+            s_last_status_us = esp_timer_get_time();
+            s_snap.connected = true;
+            s_snap.resuming = false;
+            s_snap.state = BAMBU_SVC_CONNECTED;
+            copy_msg("实时状态已更新");
+        }
         xSemaphoreGive(s_lock);
         if (!s_logged_sync) {
             s_logged_sync = true;
@@ -495,12 +568,22 @@ static void mqtt_event(void *handler_args, esp_event_base_t base, int32_t event_
     switch ((esp_mqtt_event_id_t)event_id) {
     case MQTT_EVENT_CONNECTED:
         ESP_LOGI(TAG, "MQTT connected to %s (SN %s)", s_cfg.printer_ip, s_cfg.serial);
-        s_mqtt_connected_us = esp_timer_get_time();
-        s_last_report_rx_us = 0;
-        s_warned_no_report = false;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        if (gen == s_gen) {
+            new_control_session();
+            s_mqtt_connected_us = esp_timer_get_time();
+            s_warned_no_report = false;
+            s_last_status_us = 0;
+            /* After standby the last report stays up until pushall replaces it. */
+            if (!s_snap.resuming) bambu_status_reset(&s_snap.printer);
+            else bambu_filament_reset(&s_snap.printer);
+        }
+        xSemaphoreGive(s_lock);
+        s_stream_active = false;
+        s_asm_len = s_asm_total = 0;
         s_subscribe_done = false;
         s_sn_mismatch_logged = false;
-        set_state(BAMBU_SVC_CONNECTING, false, "已认证，正在同步状态…");
+        set_state(gen, BAMBU_SVC_CONNECTING, false, "已认证，正在同步状态…");
         /* 拓竹 LAN broker 拒绝 device/+/report 通配符，会立刻 EOF 断连 */
         {
             char report[80];
@@ -519,7 +602,7 @@ static void mqtt_event(void *handler_args, esp_event_base_t base, int32_t event_
         break;
     case MQTT_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "MQTT disconnected");
-        if(s_auth_failed_gen!=gen)set_state(BAMBU_SVC_NETWORK_ERROR,false,"MQTT 已断开");
+        if(s_auth_failed_gen!=gen)set_state(gen, BAMBU_SVC_NETWORK_ERROR,false,"MQTT 已断开");
         s_mqtt_teardown = true;
         break;
     case MQTT_EVENT_ERROR: {
@@ -528,9 +611,9 @@ static void mqtt_event(void *handler_args, esp_event_base_t base, int32_t event_
         if (et == MQTT_ERROR_TYPE_CONNECTION_REFUSED && event->error_handle &&
             (event->error_handle->connect_return_code==4 || event->error_handle->connect_return_code==5)) {
             s_auth_failed_gen=gen;
-            set_state(BAMBU_SVC_AUTH_ERROR,false,"认证失败，请核对当前 LAN 访问码与开发者模式");
+            set_state(gen, BAMBU_SVC_AUTH_ERROR,false,"认证失败，请核对当前 LAN 访问码与开发者模式");
         } else {
-            set_state(BAMBU_SVC_NETWORK_ERROR, false, "MQTT 连接中断，正在重试…");
+            set_state(gen, BAMBU_SVC_NETWORK_ERROR, false, "MQTT 连接中断，正在重试…");
         }
         s_mqtt_teardown = true;
         break;
@@ -552,7 +635,6 @@ static void mqtt_event(void *handler_args, esp_event_base_t base, int32_t event_
             if(!s_sn_mismatch_logged){s_sn_mismatch_logged=true;ESP_LOGW(TAG,"discard report: serial does not match active printer");}
             break;
         }
-        s_last_report_rx_us = esp_timer_get_time();
         if (event->current_data_offset == 0) {
             ESP_LOGI(TAG, "report rx [%s] chunk=%d total=%d", topic_sn, event->data_len,
                      event->total_data_len);
@@ -619,37 +701,56 @@ static esp_err_t mqtt_client_start(void)
     return err;
 }
 
-static void maybe_warn_no_report(void)
+static void check_status_freshness(uint32_t generation)
 {
-    if (s_warned_no_report || !s_mqtt || s_mqtt_connected_us <= 0) {
-        return;
-    }
-    int64_t now = esp_timer_get_time();
-    if (now - s_mqtt_connected_us < 15LL * 1000 * 1000) {
-        return;
-    }
-    if (s_last_report_rx_us > s_mqtt_connected_us) {
-        return;
-    }
+    const int64_t second = 1000LL * 1000;
+    const int64_t now = esp_timer_get_time();
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    bool has = s_snap.printer.has_data;
-    xSemaphoreGive(s_lock);
-    if (has) {
-        return;
+    if (generation == s_gen && s_mqtt_connected_us > 0) {
+        bool stale = s_last_status_us > 0 && now - s_last_status_us > 90 * second;
+        bool never_synced = !s_last_status_us && now - s_mqtt_connected_us > 45 * second;
+        if (stale || never_synced) {
+            s_snap.connected = false;
+            s_snap.state = BAMBU_SVC_NETWORK_ERROR;
+            copy_msg("状态已超时，正在重连…");
+            s_mqtt_teardown = true;
+        } else if (!s_last_status_us && !s_warned_no_report &&
+                   now - s_mqtt_connected_us > 15 * second) {
+            s_warned_no_report = true;
+            copy_msg("未收到状态：请核对序列号、LAN 访问码和开发者模式");
+        }
     }
-    s_warned_no_report = true;
-    ESP_LOGW(TAG, "15s 内无 report：需 LAN+开发者模式；序列号/访问码须与打印机一致");
-    set_state(BAMBU_SVC_CONNECTING, false,
-              "未收到状态：请开 LAN 与开发者模式，核对序列号与访问码");
+    xSemaphoreGive(s_lock);
 }
 
+/* apply/stop notify the worker, so it blocks instead of polling; deep standby
+ * ends the sleep at the next wake-up of the loop that called it. */
 static bool generation_sleep(uint32_t gen,unsigned milliseconds)
 {
-    for(unsigned elapsed=0;elapsed<milliseconds;elapsed+=100){
-        if(gen!=s_gen)return false;
-        vTaskDelay(pdMS_TO_TICKS(100)?pdMS_TO_TICKS(100):1);
+    TickType_t start=xTaskGetTickCount(),span=pdMS_TO_TICKS(milliseconds);
+    while(gen==s_gen && !ksdiy_power_key_deep_standby()){
+        TickType_t elapsed=xTaskGetTickCount()-start;
+        if(elapsed>=span)break;
+        ulTaskNotifyTake(pdTRUE,span-elapsed);
     }
     return gen==s_gen;
+}
+
+/* Deep standby: no session and no reconnect attempts. The last report stays in the
+ * snapshot, marked resuming, until the session reopened at wake delivers a new one. */
+static void hold_for_standby(uint32_t gen)
+{
+    xSemaphoreTake(s_lock,portMAX_DELAY);
+    if(gen==s_gen){
+        s_snap.resuming=s_snap.connected||s_snap.resuming;
+        s_snap.connected=false;
+        s_snap.state=BAMBU_SVC_CONNECTING;
+        s_last_status_us=0;
+        copy_msg("息屏省电中，亮屏后自动重连");
+    }
+    xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG,"deep standby: printer session closed");
+    while(gen==s_gen && !ksdiy_power_key_wait_awake(30000)){}
 }
 
 static void worker_task(void *arg)
@@ -659,20 +760,24 @@ static void worker_task(void *arg)
         xSemaphoreTake(s_lock,portMAX_DELAY);
         bool requested=s_requested_running;uint32_t gen=s_gen;
         bambu_lan_config_t config=s_requested_cfg;
+        if(requested){s_cfg=config;s_active_gen=gen;}
         xSemaphoreGive(s_lock);
-        if(!requested){vTaskDelay(pdMS_TO_TICKS(100)?pdMS_TO_TICKS(100):1);continue;}
-        s_cfg=config;s_active_gen=gen;
+        if(!requested){ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(1000));continue;}
         unsigned backoff_ms=2000;
         while(gen==s_gen){
+            if(ksdiy_power_key_deep_standby()){hold_for_standby(gen);backoff_ms=2000;continue;}
             if(s_auth_failed_gen==gen){generation_sleep(gen,500);continue;}
-            set_state(BAMBU_SVC_CONNECTING,false,"正在连接打印机…");
+            set_state(gen, BAMBU_SVC_CONNECTING,false,"正在连接打印机…");
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_mqtt_connected_us = 0;
+            xSemaphoreGive(s_lock);
             s_mqtt_teardown=false; /* Before starting, never erase an early ERROR callback. */
             esp_err_t err=mqtt_client_start();
             if(err==ESP_OK){
                 int64_t last_push=esp_timer_get_time();
-                while(gen==s_gen && s_mqtt && !s_mqtt_teardown){
+                while(gen==s_gen && s_mqtt && !s_mqtt_teardown && !ksdiy_power_key_deep_standby()){
                     if(!generation_sleep(gen,500))break;
-                    maybe_warn_no_report();
+                    check_status_freshness(gen);
                     uint32_t min_ms=bambu_model_pushall_min_ms(s_cfg.model);
                     if(min_ms<(uint32_t)CONFIG_BAMBU_PUSHALL_MIN_INTERVAL_MS)min_ms=CONFIG_BAMBU_PUSHALL_MIN_INTERVAL_MS;
                     int64_t now=esp_timer_get_time();
@@ -681,8 +786,9 @@ static void worker_task(void *arg)
             }
             mqtt_client_destroy();
             if(gen!=s_gen)break;
+            if(ksdiy_power_key_deep_standby())continue;
             if(s_auth_failed_gen==gen)continue;
-            set_state(BAMBU_SVC_NETWORK_ERROR,false,"连接中断，正在重试…");
+            set_state(gen, BAMBU_SVC_NETWORK_ERROR,false,"连接中断，正在重试…");
             generation_sleep(gen,backoff_ms);
             if(backoff_ms<15000)backoff_ms=backoff_ms*2>15000?15000:backoff_ms*2;
         }
@@ -707,6 +813,7 @@ esp_err_t bambu_service_apply_lan(const bambu_lan_config_t *cfg)
     if(!memchr(next.printer_ip,0,sizeof(next.printer_ip)) || !memchr(next.serial,0,sizeof(next.serial)) ||
        !memchr(next.access_code,0,sizeof(next.access_code)) || !memchr(next.nickname,0,sizeof(next.nickname)))return ESP_ERR_INVALID_ARG;
     normalize_lan_cfg(&next);
+    if (bambu_model_from_serial(next.serial) == BAMBU_MODEL_P2S) next.model = BAMBU_MODEL_P2S;
     struct in_addr ip;
     if(inet_pton(AF_INET,next.printer_ip,&ip)!=1 || !ip.s_addr || (ntohl(ip.s_addr)>>24)>=224 || strlen(next.serial)<8 || strlen(next.access_code)!=8)return ESP_ERR_INVALID_ARG;
     for(const char *p=next.serial;*p;++p)if(!isalnum((unsigned char)*p))return ESP_ERR_INVALID_ARG;
@@ -714,9 +821,12 @@ esp_err_t bambu_service_apply_lan(const bambu_lan_config_t *cfg)
     if(next.model<=BAMBU_MODEL_UNKNOWN || next.model>=BAMBU_MODEL_COUNT)next.model=BAMBU_MODEL_OTHER;
     xSemaphoreTake(s_lock,portMAX_DELAY);
     s_requested_cfg=next;s_requested_running=true;++s_gen;
+    strlcpy(s_snap.serial, next.serial, sizeof(s_snap.serial));
+    s_last_status_us = 0;
     memset(s_acks,0,sizeof(s_acks));bambu_status_reset(&s_snap.printer);
-    s_snap.state=BAMBU_SVC_CONNECTING;s_snap.connected=false;copy_msg("正在连接打印机…");
+    s_snap.state=BAMBU_SVC_CONNECTING;s_snap.connected=false;s_snap.resuming=false;copy_msg("正在连接打印机…");
     xSemaphoreGive(s_lock);
+    xTaskNotifyGive(s_worker);
     return ESP_OK; /* UI returns immediately; old TLS is closed by worker. */
 }
 
@@ -724,9 +834,12 @@ void bambu_service_stop(void)
 {
     if(!s_lock)return;
     xSemaphoreTake(s_lock,portMAX_DELAY);
-    s_requested_running=false;++s_gen;s_snap.connected=false;s_snap.state=BAMBU_SVC_STOPPED;
+    s_requested_running=false;++s_gen;s_snap.connected=false;s_snap.resuming=false;s_snap.state=BAMBU_SVC_STOPPED;
+    s_snap.serial[0] = 0;
+    s_last_status_us = 0;
     bambu_status_reset(&s_snap.printer);copy_msg("未连接");
     xSemaphoreGive(s_lock);
+    if(s_worker)xTaskNotifyGive(s_worker);
 }
 
 void bambu_service_snapshot(bambu_svc_snapshot_t *out)
@@ -825,7 +938,7 @@ esp_err_t bambu_service_send_gcode_line(const char *gcode)
 
 esp_err_t bambu_service_set_nozzle_target_c(int celsius)
 {
-    int max_temp=(s_cfg.model==BAMBU_MODEL_P1P || s_cfg.model==BAMBU_MODEL_P1S || s_cfg.model==BAMBU_MODEL_A1 || s_cfg.model==BAMBU_MODEL_A1_MINI)?300:320;
+    int max_temp=(s_cfg.model==BAMBU_MODEL_P1P || s_cfg.model==BAMBU_MODEL_P1S || s_cfg.model==BAMBU_MODEL_A1 || s_cfg.model==BAMBU_MODEL_A1_MINI)?300:(s_cfg.model==BAMBU_MODEL_P2S?300:320);
     if (celsius < 0 || celsius > max_temp) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -843,7 +956,7 @@ esp_err_t bambu_service_set_nozzle_target_c(int celsius)
     cJSON_AddNumberToObject(print, "extruder_index", 0);
     cJSON_AddNumberToObject(print, "target_temp", celsius);
     esp_err_t err = publish_print_json_cjson(print);
-    if (err != ESP_OK) {
+    if (err != ESP_OK && err != BAMBU_ERR_CONFIRM_MODE && err != BAMBU_ERR_MQTT_REJECTED) {
         char line[32];
         snprintf(line, sizeof(line), "M104 S%d\n", celsius);
         return publish_gcode_param(line);
@@ -853,7 +966,7 @@ esp_err_t bambu_service_set_nozzle_target_c(int celsius)
 
 esp_err_t bambu_service_set_bed_target_c(int celsius)
 {
-    int max_temp=(s_cfg.model==BAMBU_MODEL_P1P || s_cfg.model==BAMBU_MODEL_P1S || s_cfg.model==BAMBU_MODEL_A1 || s_cfg.model==BAMBU_MODEL_A1_MINI)?100:120;
+    int max_temp=(s_cfg.model==BAMBU_MODEL_P1P || s_cfg.model==BAMBU_MODEL_P1S || s_cfg.model==BAMBU_MODEL_A1 || s_cfg.model==BAMBU_MODEL_A1_MINI)?100:(s_cfg.model==BAMBU_MODEL_P2S?110:120);
     if (celsius < 0 || celsius > max_temp) {
         return ESP_ERR_INVALID_ARG;
     }
@@ -994,7 +1107,7 @@ esp_err_t bambu_service_copy_lan_config(bambu_lan_config_t *out)
         return ESP_ERR_INVALID_ARG;
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (!s_requested_cfg.printer_ip[0] || !s_requested_cfg.access_code[0]) {
+    if (!s_requested_running || !s_requested_cfg.printer_ip[0] || !s_requested_cfg.access_code[0]) {
         xSemaphoreGive(s_lock);
         return ESP_ERR_NOT_FOUND;
     }
@@ -1055,7 +1168,7 @@ esp_err_t bambu_service_prepare_sd_print(const char *serial, uint32_t *generatio
             *generation = s_gen;
             strlcpy(printer_name, s_requested_cfg.nickname[0] ? s_requested_cfg.nickname :
                     s_requested_cfg.serial, name_capacity);
-            err = ESP_OK;
+            err = control_policy_locked();
         }
     }
     xSemaphoreGive(s_lock);

@@ -1,9 +1,12 @@
 #pragma once
 
 #include "Page.h"
+#include "ui_bambu.h"
 
 typedef struct {
     lv_obj_t *root;
+    lv_obj_t *dashboard;
+    lv_obj_t *setup;
     /* 左栏 · 设备 */
     lv_obj_t *card_device;
     lv_obj_t *lbl_printer_name;
@@ -18,6 +21,7 @@ typedef struct {
     lv_obj_t *img_camera;
     lv_obj_t *lbl_camera;
     /* 中栏 · 当前打印 */
+    ui_change_row_t change;
     lv_obj_t *card_job;
     lv_obj_t *lbl_job_file;
     lv_obj_t *img_job_preview;
@@ -41,10 +45,16 @@ typedef struct {
     lv_obj_t *lbl_file;
     lv_obj_t *lbl_identity;
     lv_obj_t *btn_cancel_job;
+    lv_obj_t *btn_pause_job;  /* 暂停 / 继续 */
+    lv_obj_t *lbl_alert;      /* HMS / 打印错误 */
+    lv_obj_t *btn_camera;
     lv_obj_t *footer;
 } HomeView_t;
+
+void HomeView_SetSetup(HomeView_t *v, bool visible, lv_event_cb_t on_menu);
 
 void HomeView_Create(HomeView_t *v, lv_obj_t *parent,
                      lv_event_cb_t on_status_click,
                      lv_event_cb_t on_menu,
-                     lv_event_cb_t on_cancel_job);
+                     lv_event_cb_t on_cancel_job,
+                     lv_event_cb_t on_pause_job);

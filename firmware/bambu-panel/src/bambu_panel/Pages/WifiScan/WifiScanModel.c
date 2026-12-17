@@ -62,8 +62,7 @@ const wifi_ap_t *WifiScanModel_GetAp(uint16_t idx)
     return &s_ap_cache[idx];
 }
 
-void WifiScanModel_Connect(const char *ssid, const char *pass)
+esp_err_t WifiScanModel_Connect(const char *ssid, const char *pass)
 {
-    HAL_WiFi_SaveCreds(ssid, pass ? pass : "");
-    HAL_WiFi_ConnectAsync(ssid, pass ? pass : "");
+    return HAL_WiFi_ConnectAsync(ssid, pass ? pass : "");
 }

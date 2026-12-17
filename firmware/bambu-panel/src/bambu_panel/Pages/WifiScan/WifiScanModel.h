@@ -39,4 +39,4 @@ const wifi_ap_t *WifiScanModel_GetApList(void);
 const wifi_ap_t *WifiScanModel_GetAp(uint16_t idx);
 
 /* ── 连接（结果经 bridge/事件上报） ── */
-void WifiScanModel_Connect(const char *ssid, const char *pass);
+esp_err_t WifiScanModel_Connect(const char *ssid, const char *pass);

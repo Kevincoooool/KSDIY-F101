@@ -10,6 +10,7 @@
  * KSDIY 通用应用模板 - 本地用户配置（NVS 持久化；模拟器走内存桩）
  */
 #include "app_settings.h"
+#include "ksdiy_power_key.h"
 #include "ksdiy_rotation.h"
 
 #include <string.h>
@@ -26,10 +27,12 @@ static const char *NS = "app_cfg";
 #define KEY_BRIGHTNESS  "bright"
 #define KEY_THEME       "theme"
 #define KEY_LANG        "lang"
+#define KEY_SCREEN_IDLE "idle_screen"
 #define KEY_ROTATION    "rot"
 #define KEY_VOICE       "voice"
 #define KEY_TOUCH_SOUND "touch_snd"
 #define KEY_VOLUME      "vol"
+#define KEY_DEEP_PANEL  "deep_panel"
 
 static app_settings_t s_cfg;
 static bool s_loaded = false;
@@ -44,6 +47,7 @@ static void apply_defaults(app_settings_t *cfg)
     cfg->language = 0;
     cfg->voice = 1;
     cfg->touch_sound = 1;
+    cfg->screen_idle = SCREEN_IDLE_3M;
     cfg->volume = 70;   /* 与 HAL_Audio 默认值一致（AUDIO_DEFAULT_VOLUME） */
 }
 
@@ -73,6 +77,10 @@ static void load_from_nvs(app_settings_t *cfg)
         cfg->language = 0;
     }
 
+    (void)nvs_get_u8(h, KEY_SCREEN_IDLE, &cfg->screen_idle);
+    if (cfg->screen_idle >= SCREEN_IDLE_COUNT)
+        cfg->screen_idle = SCREEN_IDLE_3M;
+
     (void)nvs_get_u8(h, KEY_ROTATION, &cfg->rotation);
     if (cfg->rotation > 3) {
         cfg->rotation = 0;
@@ -93,6 +101,11 @@ static void load_from_nvs(app_settings_t *cfg)
         cfg->volume = 70;
     }
 
+    (void)nvs_get_u8(h, KEY_DEEP_PANEL, &cfg->deep_panel_off);
+    if (cfg->deep_panel_off > 1) {
+        cfg->deep_panel_off = 0;
+    }
+
     nvs_close(h);
 }
 
@@ -110,9 +123,11 @@ static esp_err_t save_all(void)
     if (ret == ESP_OK) ret = nvs_set_u8(h, KEY_THEME, s_cfg.theme);
     if (ret == ESP_OK) ret = nvs_set_u8(h, KEY_LANG, s_cfg.language);
     if (ret == ESP_OK) ret = nvs_set_u8(h, KEY_ROTATION, s_cfg.rotation);
+    if (ret == ESP_OK) ret = nvs_set_u8(h, KEY_SCREEN_IDLE, s_cfg.screen_idle);
     if (ret == ESP_OK) ret = nvs_set_u8(h, KEY_VOICE, s_cfg.voice);
     if (ret == ESP_OK) ret = nvs_set_u8(h, KEY_TOUCH_SOUND, s_cfg.touch_sound);
     if (ret == ESP_OK) ret = nvs_set_u8(h, KEY_VOLUME, s_cfg.volume);
+    if (ret == ESP_OK) ret = nvs_set_u8(h, KEY_DEEP_PANEL, s_cfg.deep_panel_off);
     if (ret == ESP_OK) ret = nvs_commit(h);
 
     nvs_close(h);
@@ -137,6 +152,7 @@ esp_err_t settings_init(void)
 
     /* 音量在音频链路初始化前设定即可：HAL 缓存该值，codec 打开后统一套用 */
     HAL_Audio_SetVolume(s_cfg.volume);
+    ksdiy_power_key_set_deep_panel_off(s_cfg.deep_panel_off);
 
     ESP_LOGI(TAG, "loaded: bright=%u theme=%u lang=%u rot=%u voice=%u touch=%u vol=%u",
              s_cfg.brightness, s_cfg.theme, s_cfg.language, s_cfg.rotation,
@@ -178,6 +194,25 @@ void settings_set_language(uint8_t lang)
     save_all();
 }
 
+void settings_set_screen_idle(uint8_t choice)
+{
+    if (choice >= SCREEN_IDLE_COUNT) return;
+    uint8_t old = s_cfg.screen_idle;
+    s_cfg.screen_idle = choice;
+    if (save_all() != ESP_OK) s_cfg.screen_idle = old;
+}
+
+uint32_t settings_screen_idle_timeout(void)
+{
+    static const uint32_t timeout_ms[SCREEN_IDLE_COUNT] = {
+        [SCREEN_IDLE_30S] = 30000,
+        [SCREEN_IDLE_1M] = 60000,
+        [SCREEN_IDLE_3M] = 180000,
+        [SCREEN_IDLE_5M] = 300000,
+    };
+    return timeout_ms[s_cfg.screen_idle];
+}
+
 void settings_set_rotation(uint8_t mode)
 {
     if(mode>3 || ksdiy_rotation_save(mode)!=0) {
@@ -199,6 +234,14 @@ void settings_set_touch_sound(uint8_t enable)
 {
     s_cfg.touch_sound = (enable != 0) ? 1 : 0;
     save_all();
+}
+
+void settings_set_deep_panel_off(uint8_t enable)
+{
+    uint8_t old = s_cfg.deep_panel_off;
+    s_cfg.deep_panel_off = (enable != 0) ? 1 : 0;
+    if (save_all() != ESP_OK) s_cfg.deep_panel_off = old;
+    ksdiy_power_key_set_deep_panel_off(s_cfg.deep_panel_off);
 }
 
 /** 拖动中即时预览：只改内存 + DAC 音量，不写 NVS（松手由 set 落盘） */

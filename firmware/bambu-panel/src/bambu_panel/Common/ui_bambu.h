@@ -15,14 +15,27 @@ extern "C" {
 #define BAMBU_EVT_ACK_OK   0x40  /* arg = sequence_id（低 16 位） */
 #define BAMBU_EVT_ACK_FAIL 0x41
 
+typedef struct {
+    lv_obj_t *row, *step, *dots[2], *names[2];
+} ui_change_row_t;
+void ui_change_create(ui_change_row_t *r,lv_obj_t *parent);
+void ui_change_update(ui_change_row_t *r,const bambu_filament_view_t *v);
+
 /** 设计稿背景/卡片色 */
 #define UI_BAMBU_BG      UI_COLOR_BG
 #define UI_BAMBU_CARD    UI_COLOR_CARD
 
 /* NULL selects the local printer. A serial pins both media and status to the selected cloud printer. */
+void ui_bambu_prepare_media(const char *serial);
 void ui_bambu_open_lan_media(bool camera, const char *serial);
 const char *ui_bambu_media_cloud_serial(void);
+bool ui_bambu_media_is_resolving(void);
+void ui_bambu_retry_media(void);
+/* Checks the current synchronized LAN device against an explicitly selected serial. */
+bool ui_bambu_lan_matches(const char *serial, const bambu_svc_snapshot_t *snap);
 bool ui_bambu_copy_media_config(const char *cloud_serial, bambu_lan_config_t *out);
+
+void ui_bambu_update_label(lv_obj_t *label, const char *text);
 
 lv_obj_t *ui_bambu_chip(lv_obj_t *parent, const char *text);
 
@@ -53,8 +66,10 @@ void ui_bambu_ams_column_select(ui_bambu_ams_col_t *col, bool selected);
 void ui_bambu_ams_column_tint(ui_bambu_ams_col_t *col, lv_color_t spool, int remain_pct);
 
 /** 文件列表行（缩略图 + 元数据，设计稿） */
-lv_obj_t *ui_bambu_file_row_rich(lv_obj_t *parent, const char *name, const char *mat,
-                                 const char *time_meta, bool selected);
+#define UI_BAMBU_FILE_ROW_HEIGHT 66
+lv_obj_t *ui_bambu_file_row(lv_obj_t *parent);
+void ui_bambu_file_row_set(lv_obj_t *row, const char *name, const char *detail, bool directory);
+void ui_bambu_file_row_select(lv_obj_t *row, bool selected);
 
 /** 左侧存储源大按钮（本地/SD/云端） */
 lv_obj_t *ui_bambu_storage_nav_btn(lv_obj_t *parent, const char *icon, const char *label,

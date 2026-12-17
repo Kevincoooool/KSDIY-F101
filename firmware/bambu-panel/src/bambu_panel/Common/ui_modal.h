@@ -11,7 +11,7 @@
  *
  * 全部挂 lv_layer_top() 上的 modal_root（低于键盘/Toast，盖住页面栈）：
  *   - 栈式多 modal：每层 = 全屏遮罩 + 居中卡片，层叠加深变暗
- *   - 卡片 SCALE_FADE 进出（transform_scale 243→256 + overshoot，280ms）
+ *   - 卡片短距离位移，遮罩保持固定透明度
  *   - ui_modal_close_top() 供 pm_back() 返回链关闭最顶弹窗
  *   - ui_loading_show() 转圈遮罩（三圆点动画，零小部件依赖）
  *
@@ -38,6 +38,7 @@ typedef struct {
     lv_coord_t width;          /* 0 = UI_SCREEN_W - 56（与确认框同宽） */
     lv_opa_t dim;              /* 遮罩浓度；0 = 默认 LV_OPA_60 */
     bool close_on_outside;     /* 点击卡片外区域关闭（默认 false） */
+    bool fullscreen;           /* 不透明整屏，无进出位移动画 */
 } ui_modal_builder_t;
 
 /** 打开一个 Modal，返回卡片容器（往里 add 子对象即可）；转场动画自动播 */
@@ -48,6 +49,9 @@ void ui_modal_close(lv_obj_t *card);
 
 /** 关闭最顶层 Modal（pm_back() 返回链用）；无 Modal 时空操作 */
 void ui_modal_close_top(void);
+
+/** 重建页面前立即关闭所有弹窗，同步执行关闭回调。 */
+void ui_modal_close_all(void);
 
 /** 是否有 Modal 打开 */
 bool ui_modal_is_open(void);

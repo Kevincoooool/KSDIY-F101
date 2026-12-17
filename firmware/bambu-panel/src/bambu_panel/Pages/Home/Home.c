@@ -8,22 +8,28 @@
 
 #include "../About/About.h"
 #include "../Control/Control.h"
+#include "../Device/Device.h"
+#include "../Remote/Remote.h"
+#include "../Farm/Farm.h"
 #include "../Filament/Filament.h"
 #include "../Print/Print.h"
 #include "../WifiScan/WifiScan.h"
 
 #include "bambu_cloud.h"
 #include "bambu_job_cover.h"
+#include "bambu_cover_png.h"
 #include "bambu_preview.h"
 #include "bambu_profile.h"
 #include "ui_bambu.h"
 #include "bambu_service.h"
+#include "bambuddy.h"
 #include "i18n.h"
 #include "ui_screen.h"
 
 #include "bambu_photo.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -42,6 +48,10 @@ typedef struct {
     HomeModel_t shown;
     bool shown_valid;
     bool cover_active;
+    bool preview_pending;
+    char lookup_serial[sizeof(((bambu_cloud_device_t *)0)->serial)];
+    uint32_t lookup_tick;
+    char camera_message[96];
     bambu_model_t photo_model;    /* 当前已显示照片的机型（COUNT=尚未显示） */
 } home_presenter_t;
 
@@ -54,58 +64,55 @@ static void on_select_printer(lv_event_t *e);
 static void on_fleet_filter(lv_event_t *e);
 static void refresh_mode(void);
 
-/* 机型照片：数据是内置 PNG 常量，仅机型变化时换 src（1s 定时器防重解码） */
+static void home_drop_photo(const HomeView_t *v)
+{
+    lv_image_dsc_t *d = &s_home.photo_dsc;
+    if (!d->data) return;
+    lv_obj_add_flag(v->img_photo, LV_OBJ_FLAG_HIDDEN);
+    lv_image_set_src(v->img_photo, NULL);
+    lv_image_cache_drop(d);
+    lv_image_header_cache_drop(d);
+    free((void *)d->data);
+    *d = (lv_image_dsc_t){0};
+}
+
 static void home_apply_photo(const HomeView_t *v, bambu_model_t model)
 {
+    home_drop_photo(v);
+    /* New black tower silhouettes need contrast against the dark panel. */
+    lv_obj_set_style_bg_opa(v->img_printer, LV_OPA_TRANSP, 0);
     const uint8_t *png = NULL;
     size_t len = 0;
-    if (!bambu_photo_for_model(model, &png, &len) || len < 32) {
-        lv_obj_add_flag(v->img_photo, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(v->lbl_photo_ph, LV_OBJ_FLAG_HIDDEN);
-        return;
-    }
-
-    /* PNG IHDR 宽高（big-endian @16..23）；压缩源由 LodePNG 解码，不能标为原始像素 */
-    uint32_t w = ((uint32_t)png[16] << 24) | ((uint32_t)png[17] << 16) |
-                 ((uint32_t)png[18] << 8) | (uint32_t)png[19];
-    uint32_t h = ((uint32_t)png[20] << 24) | ((uint32_t)png[21] << 16) |
-                 ((uint32_t)png[22] << 8) | (uint32_t)png[23];
-    if (w == 0 || h == 0 || w > 4096 || h > 4096) {
+    bambu_cover_pixels_t pixels;
+    if (!bambu_photo_for_model(model, &png, &len) ||
+        bambu_cover_png_decode(png, len, 176, &pixels) != 0) {
         lv_obj_add_flag(v->img_photo, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(v->lbl_photo_ph, LV_OBJ_FLAG_HIDDEN);
         return;
     }
 
     lv_image_dsc_t *d = &s_home.photo_dsc;
-    lv_image_cache_drop(d);
-    lv_image_header_cache_drop(d);
     d->header.magic = LV_IMAGE_HEADER_MAGIC;
-    d->header.cf = LV_COLOR_FORMAT_RAW_ALPHA;
-    d->header.w = (uint16_t)w;
-    d->header.h = (uint16_t)h;
-    d->header.stride = 0;
-    d->data_size = (uint32_t)len;
-    d->data = png;
+    d->header.cf = LV_COLOR_FORMAT_ARGB8888;
+    d->header.w = pixels.width;
+    d->header.h = pixels.height;
+    d->header.stride = pixels.stride;
+    d->data_size = pixels.stride * pixels.height;
+    d->data = pixels.pixels;
     lv_image_set_src(v->img_photo, d);
 
-    /* 等比缩进照片盒内边距内（盒为横条/竖条不定，取宽高较小侧） */
     lv_obj_update_layout(v->img_printer);
-    int32_t bw = lv_obj_get_width(v->img_printer);
-    int32_t bh = lv_obj_get_height(v->img_printer);
-    enum { k_photo_pad = 6 };
-    int32_t inner_w = bw - 2 * k_photo_pad;
-    int32_t inner_h = bh - 2 * k_photo_pad;
-    if (inner_w < 8) {
-        inner_w = 8;
+    int32_t inner_w = LV_MAX(8, lv_obj_get_width(v->img_printer) - 12);
+    int32_t inner_h = LV_MAX(8, lv_obj_get_height(v->img_printer) - 12);
+    int32_t scale = LV_MIN(inner_w * 256 / pixels.width, inner_h * 256 / pixels.height);
+    if (model == BAMBU_MODEL_P3C || model == BAMBU_MODEL_H3C || model == BAMBU_MODEL_X2D) {
+        /* The square covers include transparent margins around the product. */
+        scale = scale * 5 / 4;
+        lv_obj_set_style_radius(v->img_printer, 12, 0);
+        lv_obj_set_style_bg_color(v->img_printer, lv_color_hex(0xbac9cb), 0);
+        lv_obj_set_style_bg_opa(v->img_printer, LV_OPA_COVER, 0);
     }
-    if (inner_h < 8) {
-        inner_h = 8;
-    }
-    int32_t inner = inner_w < inner_h ? inner_w : inner_h;
-    uint32_t max_wh = w > h ? w : h;
-    lv_image_set_scale(v->img_photo, (uint16_t)(inner * 256 / max_wh));
-    printf("[HOME] photo model=%d png=%ux%u len=%u box=%ldx%ld\n", (int)model, (unsigned)w,
-           (unsigned)h, (unsigned)len, (long)bw, (long)bh);
+    lv_image_set_scale(v->img_photo, scale);
     lv_image_set_antialias(v->img_photo, true);
     lv_obj_center(v->img_photo);
     lv_obj_clear_flag(v->img_photo, LV_OBJ_FLAG_HIDDEN);
@@ -133,7 +140,9 @@ static void home_set_visible(lv_obj_t *obj, bool visible)
 
 static bool home_camera_config(const HomeModel_t *model, bambu_lan_config_t *config)
 {
-    if (!model->serial[0] || !HAL_WiFi_IsConnected()) return false;
+    if (model->remote || !model->serial[0] || !HAL_WiFi_IsConnected()) return false;
+    /* An offline LAN printer has no camera either; do not show "connecting" forever. */
+    if (!model->cloud && !model->connected) return false;
     if (!ui_bambu_copy_media_config(model->cloud ? model->serial : NULL, config)) return false;
     return !strcasecmp(model->serial, config->serial);
 }
@@ -152,29 +161,68 @@ void home_open_media(bool camera)
     }
 }
 
+/* Home shows a slow remote picture; the remote camera page refreshes faster. */
+#define HOME_REMOTE_CAMERA_MS 4000
+
 static void home_update_camera(void)
 {
     HomeView_t *v = &s_home.view;
+    s_home.preview_pending = false;
     if (!v->img_camera) return;
 
     bambu_lan_config_t config = {0};
-    char message[96];
+    char *message = s_home.camera_message;
+    const size_t message_size = sizeof(s_home.camera_message);
     bool visible = false;
-    if (home_camera_config(&s_home.shown, &config)) {
-        bambu_cam_state_t state;
-        bambu_preview_open(v->img_camera, &config);
-        visible = bambu_preview_update(v->img_camera, &state, message, sizeof(message));
-        if (visible) {
-            strlcpy(message, "实时画面", sizeof(message));
+    bool ready = home_camera_config(&s_home.shown, &config);
+    if (!ready && s_home.shown.cloud && s_home.shown.serial[0] && HAL_WiFi_IsConnected()) {
+        /* Resolve off the UI thread even if the user never opens the Camera tab. */
+        if (strcmp(s_home.lookup_serial, s_home.shown.serial) ||
+            lv_tick_elaps(s_home.lookup_tick) >= 30000) {
+            strlcpy(s_home.lookup_serial, s_home.shown.serial, sizeof(s_home.lookup_serial));
+            s_home.lookup_tick = lv_tick_get();
+            ui_bambu_prepare_media(s_home.shown.serial);
         }
     } else {
-        bambu_preview_close(v->img_camera);
-        strlcpy(message, s_home.shown.serial[0] ? "等待局域网相机" : "连接打印机",
-                sizeof(message));
+        s_home.lookup_serial[0] = 0;
     }
+    if (ready) {
+        bambu_cam_state_t state;
+        bambu_preview_open(v->img_camera, &config);
+        visible = bambu_preview_update(v->img_camera, &state, message, message_size);
+        s_home.preview_pending = state == BAMBU_CAM_CONNECTING ||
+                                 (state == BAMBU_CAM_STREAMING && !visible);
+        if (visible && state == BAMBU_CAM_STREAMING) {
+            strlcpy(message, "实时画面", message_size);
+        }
+    } else if (s_home.shown.remote && HAL_WiFi_IsConnected()) {
+        bambu_cam_state_t state;
+        bambu_preview_open_remote(v->img_camera, HOME_REMOTE_CAMERA_MS);
+        visible = bambu_preview_update(v->img_camera, &state, message, message_size);
+        s_home.preview_pending = state == BAMBU_CAM_CONNECTING;
+        /* A stale frame keeps its reason on the label. */
+        if (visible && !message[0]) strlcpy(message, "远程画面 · Bambuddy", message_size);
+    } else {
+        bambu_preview_close(v->img_camera);
+        const char *why = !s_home.shown.configured ? "添加打印机后可查看实时画面" :
+                          s_home.shown.remote ? "远程模式：回到局域网后显示实时画面" :
+                          !HAL_WiFi_IsConnected() ? "Wi-Fi 未连接" :
+                          s_home.shown.connecting ? "正在连接打印机" :
+                          !s_home.shown.cloud && !s_home.shown.connected ? "打印机未连接" :
+                          s_home.shown.cloud && ui_bambu_media_is_resolving() ? "正在查找打印机…" :
+                          "等待局域网相机";
+        strlcpy(message, why, message_size);
+    }
+    home_set_visible(v->btn_camera, s_home.shown.connected || s_home.shown.cloud);
     const char *label = tr(message);
     home_set_label(v->lbl_camera, label, lv_label_get_text(v->lbl_camera));
     home_set_visible(v->img_printer, !visible);
+    if (ui_theme_get_mode() == UI_THEME_LIGHT) {
+        lv_obj_t *stage = lv_obj_get_parent(v->img_camera);
+        lv_color_t surface = visible ? lv_color_hex(0x101c27) : UI_COLOR_CARD_HI;
+        if (!lv_color_eq(lv_obj_get_style_bg_color(stage, 0), surface))
+            lv_obj_set_style_bg_color(stage, surface, 0);
+    }
 }
 
 static void home_refresh(void)
@@ -183,6 +231,8 @@ static void home_refresh(void)
     HomeModel_GetSnapshot(&model);
     const HomeModel_t *shown = s_home.shown_valid ? &s_home.shown : NULL;
     HomeView_t *v = &s_home.view;
+    if (!shown || shown->configured != model.configured || shown->cloud != model.cloud)
+        HomeView_SetSetup(v, !model.configured && !model.cloud, on_menu);
     if (v->card_device) {
         if (!shown || shown->card_level != model.card_level) {
             lv_color_t border = UI_COLOR_ACCENT;
@@ -202,7 +252,19 @@ static void home_refresh(void)
         home_set_label(v->lbl_printer_name, model.printer_name, shown ? shown->printer_name : NULL);
         home_set_label(v->lbl_online, model.online_line, shown ? shown->online_line : NULL);
         home_set_label(v->lbl_idle, model.idle_sub, shown ? shown->idle_sub : NULL);
+        home_set_visible(v->lbl_idle, model.idle_sub[0] && (model.connected || model.cloud));
+        home_set_visible(v->img_job_preview, model.connected && model.has_job_detail && !model.filament.busy);
+        home_set_visible(v->lbl_job_file,!model.filament.busy);
+        ui_change_update(&v->change,&model.filament);
         home_set_label(v->lbl_cloud, model.cloud_line, shown ? shown->cloud_line : NULL);
+        if (v->btn_cloud && (!shown || shown->connected != model.connected ||
+                             shown->cloud != model.cloud || shown->refreshing != model.refreshing)) {
+            /* Without a live printer this button is the next step, so it gets the primary fill. */
+            const bool cta = !model.connected && !model.cloud && !model.refreshing;
+            lv_color_t bg = cta ? UI_COLOR_PRIMARY : UI_COLOR_CARD_HI;
+            lv_obj_set_style_bg_color(v->btn_cloud, bg, 0);
+            lv_obj_set_style_text_color(v->lbl_cloud, cta ? ui_on_fill(bg) : UI_COLOR_TEXT, 0);
+        }
 
         home_set_label(v->lbl_job_file, model.file_text, shown ? shown->file_text : NULL);
         home_set_label(v->lbl_job_pct, model.progress_text, shown ? shown->progress_text : NULL);
@@ -210,8 +272,18 @@ static void home_refresh(void)
             lv_bar_set_value(v->bar_job, model.progress_pct, LV_ANIM_OFF);
         }
         home_set_label(v->lbl_job_remain, model.remain_text, shown ? shown->remain_text : NULL);
+        if (v->lbl_job_layer && (!shown || shown->connected != model.connected)) {
+            lv_obj_set_style_text_align(v->lbl_job_remain, model.connected ?
+                                        LV_TEXT_ALIGN_RIGHT : LV_TEXT_ALIGN_LEFT, 0);
+        }
+        /* "--" (unknown) and "" (idle) both mean there is no progress worth showing. */
+        const bool has_progress = model.progress_text[0] && strcmp(model.progress_text, "--");
+        home_set_visible(v->bar_job, has_progress);
+        home_set_visible(v->lbl_job_pct, has_progress);
         home_set_label(v->lbl_job_layer, model.layer_text, shown ? shown->layer_text : NULL);
         home_set_visible(v->lbl_job_layer, model.layer_text[0] != '\0');
+        home_set_label(v->lbl_alert, model.alert_text, shown ? shown->alert_text : NULL);
+        home_set_visible(v->lbl_alert, model.alert_text[0] != '\0');
         home_set_label(v->lbl_nozzle_val, model.nozzle_val, shown ? shown->nozzle_val : NULL);
         home_set_label(v->lbl_nozzle_tgt, model.nozzle_tgt, shown ? shown->nozzle_tgt : NULL);
         home_set_label(v->lbl_bed_val, model.bed_val, shown ? shown->bed_val : NULL);
@@ -234,13 +306,16 @@ static void home_refresh(void)
     }
 
     if (v->btn_cancel_job) {
-        const bool show_controls = model.has_job_detail && !model.cloud;
+        const bool show_controls = model.has_job_detail && !model.cloud && model.connected;
         home_set_visible(v->footer, show_controls);
         home_set_visible(v->btn_cancel_job, show_controls);
+        home_set_visible(v->btn_pause_job, show_controls && (model.can_pause || model.can_resume));
+        if (!shown || shown->can_resume != model.can_resume)
+            lv_label_set_text(lv_obj_get_child(v->btn_pause_job, 0), tr(model.can_resume ? "继续" : "暂停"));
     }
 
-    const bool cover_active = model.job_active && !model.cloud &&
-                              model.file_text[0] && strcmp(model.file_text, "—") != 0;
+    const bool cover_active = model.job_active && !model.cloud && !model.remote &&
+                              model.file_text[0] && strcmp(model.file_text, "--") != 0;
     if (s_home.job_cover && v->img_job_cover && (cover_active || s_home.cover_active || !shown)) {
         bambu_job_cover_maybe_fetch(s_home.job_cover, cover_active, model.file_text,
                                     model.gcode_file, model.plate_idx);
@@ -256,7 +331,10 @@ static void show_mode(bool show_fleet)
     if (!s_home.root || s_home.fleet_visible == show_fleet) return;
     s_home.fleet_visible = show_fleet;
     if (show_fleet) {
-        bambu_preview_close(s_home.view.img_camera);
+        /* Automatic single-printer selection may already be using cloud status.
+         * Remember the actual source, not the initial fleet size. */
+        if (s_home.shown_valid && s_home.shown.serial[0] && !s_home.shown.remote)
+            single_cloud = s_home.shown.cloud;
         if (s_home.cover_active) {
             bambu_job_cover_maybe_fetch(s_home.job_cover, false, "", "", 0);
             s_home.cover_active = false;
@@ -283,11 +361,20 @@ static void open_single(bool cloud)
     mode_chosen = true;
     s_home.select_failed = false;
     s_home.requested_serial[0] = 0;
+    s_home.lookup_serial[0] = 0;
     single_cloud = cloud;
     HomeModel_SetCloudPreferred(cloud);
     show_mode(false);
     home_refresh();
     home_update_camera();
+}
+
+void home_prefer_lan(void)
+{
+    mode_chosen = true;
+    single_cloud = false;
+    fleet_mode = false;
+    HomeModel_SetLanPreferred();
 }
 
 void home_open_fleet(void)
@@ -314,7 +401,9 @@ static void on_select_printer(lv_event_t *event)
         return;
     }
     if (index == fleet_snapshot.selected) {
-        open_single(true);
+        bool same_lan = s_home.shown_valid && !s_home.shown.cloud && !s_home.shown.remote &&
+                        s_home.shown.connected && !strcasecmp(serial, s_home.shown.serial);
+        open_single(!same_lan);
         return;
     }
 
@@ -349,6 +438,18 @@ static void refresh_mode(void)
         return;
     }
 
+    /* The overview hides the detail subtree. A live P2S can keep its one
+     * authenticated socket, without presenting frames or opening a new stream.
+     * Recheck ownership while visible. Pause/destroy/standby still detach it. */
+    lv_obj_t *image = s_home.view.img_camera;
+    if (bambu_preview_holds_p2s(image)) {
+        bambu_lan_config_t current = {0};
+        if (s_home.requested_serial[0] || !home_camera_config(&s_home.shown, &current) ||
+            !bambu_preview_matches(image, &current))
+            bambu_preview_close(image);
+    } else {
+        bambu_preview_close(image);
+    }
     if (s_home.requested_serial[0]) {
         if (fleet_snapshot.selected < fleet_snapshot.count &&
             !strcmp(s_home.requested_serial,
@@ -381,27 +482,55 @@ static void on_status_click(lv_event_t *e)
     else home_open_media(true);
 }
 
+void home_set_overview(bool overview)
+{
+    if (!pm_page_is_top(&page_home) || !s_home.root || s_home.fleet_visible == overview) return;
+    if (overview) {
+        if (farm_available()) pm_push(&page_farm);
+        else home_open_fleet();
+    } else {
+        open_single(single_cloud);
+    }
+}
+
 static void on_menu(lv_event_t *e)
 {
     const char *target = (const char *)lv_event_get_user_data(e);
     if (!target) {
         return;
     }
-    if (strcmp(target, "fleet_view") == 0) {
-        home_open_fleet();
+    if (!strcmp(target, "fleet_view") || !strcmp(target, "single_view")) {
+        home_set_overview(!strcmp(target, "fleet_view"));
         return;
     }
-    if (strcmp(target, "single_view") == 0) {
-        open_single(single_cloud);
+    if (s_home.shown.remote && (!strcmp(target, "tab_control") || !strcmp(target, "device_page") ||
+                                !strcmp(target, "printer_connection"))) {
+        pm_push(&page_remote);   /* LAN pages cannot reach the printer; Bambuddy can */
+        return;
+    }
+    if (!strcmp(target, "remote")) {
+        pm_push(&page_remote);
         return;
     }
     if (s_home.shown.cloud && (!strcmp(target, "tab_control") || !strcmp(target, "tab_filament") ||
                                !strcmp(target, "device") || !strcmp(target, "filament"))) {
-        ui_toast(tr("公网只读"), UI_TOAST_INFO);
+        HomeModel_t current;
+        HomeModel_GetSnapshot(&current);
+        bambu_svc_snapshot_t lan;
+        bambu_service_snapshot(&lan);
+        if (current.cloud && ui_bambu_lan_matches(current.serial, &lan)) {
+            pm_push(!strcmp(target, "filament") || !strcmp(target, "tab_filament") ?
+                    &page_filament : &page_control);
+        } else if (current.cloud && current.serial[0]) {
+            print_open_lan(current.serial);
+        } else if (current.cloud) {
+            pm_push(&page_bambu_cloud);
+        }
         return;
     }
     if (strcmp(target, "printer_connection") == 0) {
-        pm_push(s_home.shown.cloud ? &page_bambu_cloud : &page_print);
+        if (s_home.shown.cloud) pm_push(&page_bambu_cloud);
+        else print_open_lan(NULL);
     } else if (strcmp(target, "tab_camera") == 0 || strcmp(target, "tab_files") == 0) {
         ui_bambu_open_lan_media(strcmp(target, "tab_camera") == 0,
                                 s_home.shown.cloud ? s_home.shown.serial : NULL);
@@ -416,9 +545,11 @@ static void on_menu(lv_event_t *e)
     } else if (strcmp(target, "bambu_cloud") == 0) {
         pm_push(&page_bambu_cloud);
     } else if (strcmp(target, "print") == 0) {
-        pm_push(&page_print);
+        print_open_lan(NULL);
     } else if (strcmp(target, "device") == 0) {
         pm_push(&page_control);
+    } else if (strcmp(target, "device_page") == 0) {
+        pm_push(&page_device);
     } else if (strcmp(target, "filament") == 0) {
         pm_push(&page_filament);
     } else if (strcmp(target, "wifi") == 0) {
@@ -433,14 +564,32 @@ static void on_menu(lv_event_t *e)
 static void on_cancel_job(lv_event_t *e)
 {
     (void)e;
-    if (!s_home.shown.cloud) ui_bambu_command_result(bambu_service_stop_print(),"停止打印");
+    if (s_home.shown.remote) remote_confirm_stop();
+    else if (!s_home.shown.cloud) ui_bambu_confirm_stop_print();
+    home_refresh();
+}
+
+static void on_pause_job(lv_event_t *e)
+{
+    (void)e;
+    HomeModel_t model;
+    HomeModel_GetSnapshot(&model);
+    if (model.remote) {
+        if (!(model.can_resume ? bambuddy_resume() : bambuddy_pause()))
+            ui_toast(tr("Bambuddy 正忙，请稍后再试"), UI_TOAST_INFO);
+        return;
+    }
+    if (model.cloud) return;
+    ui_bambu_command_result(model.can_resume ? bambu_service_resume() :
+                            model.can_pause ? bambu_service_pause() : ESP_ERR_INVALID_STATE,
+                            model.can_resume ? "继续打印" : "暂停打印");
     home_refresh();
 }
 
 static void home_update_timer_cb(lv_timer_t *timer)
 {
-    (void)timer;
     refresh_mode();
+    lv_timer_set_period(timer, !s_home.fleet_visible && s_home.preview_pending ? 150 : 500);
 }
 
 static lv_obj_t *home_create(lv_obj_t *parent, void *user_data)
@@ -449,7 +598,7 @@ static lv_obj_t *home_create(lv_obj_t *parent, void *user_data)
     memset(&s_home, 0, sizeof(s_home));
     s_home.photo_model = BAMBU_MODEL_COUNT;   /* 强制首帧应用照片 */
     s_home.root = ui_create_page_root(parent);
-    HomeView_Create(&s_home.view, s_home.root, on_status_click, on_menu, on_cancel_job);
+    HomeView_Create(&s_home.view, s_home.root, on_status_click, on_menu, on_cancel_job, on_pause_job);
     s_home.job_cover = bambu_job_cover_create(s_home.view.img_job_cover,
                                               s_home.view.lbl_job_cover_ph);
     s_home.timer = lv_timer_create(home_update_timer_cb, 500, NULL);
@@ -468,8 +617,7 @@ static void home_destroy(void *user_data)
         s_home.timer = NULL;
     }
     bambu_preview_close(s_home.view.img_camera);
-    lv_image_cache_drop(&s_home.photo_dsc);
-    lv_image_header_cache_drop(&s_home.photo_dsc);
+    home_drop_photo(&s_home.view);
     bambu_job_cover_destroy(s_home.job_cover);
     memset(&s_home, 0, sizeof(s_home));
 }
@@ -480,16 +628,18 @@ static void home_on_pause(void *user_data)
     if (s_home.timer) {
         lv_timer_pause(s_home.timer);
     }
+    bambu_job_cover_cancel(s_home.job_cover);
     bambu_preview_close(s_home.view.img_camera);
 }
 
 static void home_on_resume(void *user_data)
 {
     (void)user_data;
-    if (s_home.timer) {
-        lv_timer_resume(s_home.timer);
-    }
-    refresh_mode();
+    if (!s_home.timer) return;
+    /* Give the cached page one refresh before taking network and fleet snapshots. */
+    lv_timer_reset(s_home.timer);
+    lv_timer_set_period(s_home.timer, 65);
+    lv_timer_resume(s_home.timer);
 }
 
 static void home_on_language(void *user_data)
@@ -500,11 +650,15 @@ static void home_on_language(void *user_data)
         HomeFleet_Update(&s_home.fleet, &fleet_snapshot, NULL);
     } else {
         home_refresh();
+        lv_obj_t *label = s_home.view.lbl_camera;
+        if (label && s_home.camera_message[0])
+            home_set_label(label, tr(s_home.camera_message), lv_label_get_text(label));
     }
 }
 
 const page_t page_home = {
     .name = "首页",   /* 与 Tab 标签一致（selftest/日志按此名断言） */
+    .transition = PM_TRANS_NONE,
     .create = home_create,
     .destroy = home_destroy,
     .on_pause = home_on_pause,

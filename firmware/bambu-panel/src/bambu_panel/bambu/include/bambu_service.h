@@ -13,6 +13,11 @@
 extern "C" {
 #endif
 
+#define BAMBU_ERR_CONFIRM_MODE 0x42A1
+#define BAMBU_ERR_MQTT_REJECTED 0x42A2
+uint32_t bambu_control_session(void);
+bool bambu_confirm_mode(uint32_t session);
+
 typedef enum {
     BAMBU_SVC_STOPPED = 0,
     BAMBU_SVC_CONNECTING,
@@ -33,8 +38,12 @@ typedef struct {
 typedef struct {
     bambu_svc_state_t state;
     bool connected;
+    /* The session was closed for deep standby and is reopening: printer still holds the
+     * last report. UI keeps showing it (marked refreshing) instead of falling back. */
+    bool resuming;
     char message[96];
     bambu_status_t printer;
+    char serial[sizeof(((bambu_lan_config_t *)0)->serial)];
 } bambu_svc_snapshot_t;
 
 void bambu_service_init(void);

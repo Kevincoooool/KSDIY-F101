@@ -29,7 +29,7 @@ static const char *auth_short_name(uint8_t authmode)
     case WIFI_AUTH_WPA2_PSK:      return "WPA2";
     case WIFI_AUTH_WPA_WPA2_PSK:  return "WPA/2";
     case WIFI_AUTH_WPA3_PSK:      return "WPA3";
-    default:                      return "";
+    default:                      return tr("WiFi 密码");
     }
 }
 
@@ -46,7 +46,7 @@ void WifiScanView_Create(WifiScanView_t *v, lv_obj_t *parent,
     ui_create_btn_bind(footer, LV_SYMBOL_REFRESH " 扫描网络", LV_PCT(100), ui_land_btn_h(),
                        UI_BTN_OUTLINE, on_refresh, NULL);
 
-    v->lbl_status = ui_create_label(content, tr("可用网络"),
+    v->lbl_status = ui_create_label_bind(content, "可用网络",
                                     UI_FONT_BODY, UI_COLOR_TEXT_SEC);
     lv_obj_set_width(v->lbl_status, LV_PCT(100));
 
@@ -77,7 +77,7 @@ void WifiScanView_ShowScanning(WifiScanView_t *v)
 {
     if (!v->ap_list) return;
     lv_obj_clean(v->ap_list);
-    ui_create_label(v->ap_list, tr("正在扫描..."), NULL, UI_COLOR_TEXT_SEC);
+    /* The status line above already says "正在扫描..."; the list stays empty until results arrive. */
 }
 
 void WifiScanView_ShowApList(WifiScanView_t *v, const wifi_ap_t *aps, uint16_t count,
@@ -88,7 +88,7 @@ void WifiScanView_ShowApList(WifiScanView_t *v, const wifi_ap_t *aps, uint16_t c
     lv_obj_clean(v->ap_list);
 
     if (count == 0 || !aps) {
-        ui_create_label(v->ap_list, tr("未发现热点，请点刷新重试"), NULL, UI_COLOR_TEXT_SEC);
+        ui_create_label_bind(v->ap_list, "未发现热点，请点刷新重试", NULL, UI_COLOR_TEXT_SEC);
         return;
     }
 
@@ -195,31 +195,33 @@ static void pwd_build(lv_obj_t *card, void *ud)
     ui_create_label(card, title, UI_FONT_TITLE, UI_COLOR_TEXT);
 
     const char *hint = (c->authmode == WIFI_AUTH_OPEN)
-                           ? tr("开放网络，密码可留空")
+                           ? tr("开放网络，无需密码")
                            : auth_short_name(c->authmode);
     ui_create_label(card, hint, NULL, UI_COLOR_TEXT_SEC);
 
-    lv_obj_t *pwd_row = ui_create_row(card);
-    v->pwd_ta = lv_textarea_create(pwd_row);
-    lv_obj_set_flex_grow(v->pwd_ta, 1);
-    lv_obj_set_height(v->pwd_ta, ui_land_input_h());
-    lv_textarea_set_one_line(v->pwd_ta, true);
-    lv_textarea_set_placeholder_text(v->pwd_ta, tr("WiFi 密码"));
-    lv_textarea_set_password_mode(v->pwd_ta, true);
-    ui_style_textarea_field(v->pwd_ta);
+    if (c->authmode != WIFI_AUTH_OPEN) {
+        lv_obj_t *pwd_row = ui_create_row(card);
+        v->pwd_ta = lv_textarea_create(pwd_row);
+        lv_obj_set_flex_grow(v->pwd_ta, 1);
+        lv_obj_set_height(v->pwd_ta, ui_land_input_h());
+        lv_textarea_set_one_line(v->pwd_ta, true);
+        tr_bind_placeholder(v->pwd_ta, "WiFi 密码");
+        lv_textarea_set_password_mode(v->pwd_ta, true);
+        ui_style_textarea_field(v->pwd_ta);
 
-    ui_create_btn(pwd_row, LV_SYMBOL_EYE_OPEN, 46, 46,
-                  UI_BTN_OUTLINE, on_pwd_eye, v->pwd_ta);
+        ui_create_btn(pwd_row, LV_SYMBOL_EYE_OPEN, 46, 46,
+                      UI_BTN_OUTLINE, on_pwd_eye, v->pwd_ta);
 
-    ui_keyboard_bind(v->pwd_ta);
+        ui_keyboard_bind(v->pwd_ta);
+    }
 
     lv_obj_t *btn_row = ui_create_row(card);
-    ui_create_btn(btn_row, tr("取消"), 0, UI_BTN_H_SM, UI_BTN_OUTLINE,
+    ui_create_btn_bind(btn_row, "取消", 0, UI_BTN_H_SM, UI_BTN_OUTLINE,
                   c->on_cancel, NULL);
-    ui_create_btn(btn_row, tr(LV_SYMBOL_OK " 连接"), 0, UI_BTN_H_SM,
+    ui_create_btn_bind(btn_row, LV_SYMBOL_OK " 连接", 0, UI_BTN_H_SM,
                   UI_BTN_FILLED, c->on_connect, NULL);
 
-    ui_keyboard_attach(v->pwd_ta);
+    if (v->pwd_ta) ui_keyboard_attach(v->pwd_ta);
 }
 
 void WifiScanView_ShowPwdDialog(WifiScanView_t *v, const char *ssid, uint8_t authmode,
@@ -283,7 +285,7 @@ static void fail_build(lv_obj_t *card, void *ud)
 {
     fail_dlg_ctx_t *c = (fail_dlg_ctx_t *)ud;
 
-    ui_create_label(card, tr("连接失败"), UI_FONT_TITLE, UI_COLOR_TEXT);
+    ui_create_label_bind(card, "连接失败", UI_FONT_TITLE, UI_COLOR_TEXT);
     ui_create_label(card, c->ssid, NULL, UI_COLOR_TEXT);
     ui_create_label(card, c->reason_text, NULL, UI_COLOR_TEXT_SEC);
 
@@ -292,13 +294,13 @@ static void fail_build(lv_obj_t *card, void *ud)
     ui_create_label(card, code, UI_FONT_CAPTION, UI_COLOR_TEXT_SEC);
 
     /* 主操作整行：重新输入密码（密码错误是最高频原因） */
-    ui_create_btn(card, tr("重新输入密码"), 0, UI_BTN_H_SM, UI_BTN_FILLED,
+    ui_create_btn_bind(card, "重新输入密码", 0, UI_BTN_H_SM, UI_BTN_FILLED,
                   c->on_reinput, NULL);
     /* 次操作行：取消 + 重试（同密码再连一次） */
     lv_obj_t *row = ui_create_row(card);
-    ui_create_btn(row, tr("取消"), 0, UI_BTN_H_SM, UI_BTN_SUBTLE,
+    ui_create_btn_bind(row, "取消", 0, UI_BTN_H_SM, UI_BTN_SUBTLE,
                   on_fail_dismiss, c);
-    ui_create_btn(row, tr("重试"), 0, UI_BTN_H_SM, UI_BTN_OUTLINE,
+    ui_create_btn_bind(row, "重试", 0, UI_BTN_H_SM, UI_BTN_OUTLINE,
                   c->on_retry, NULL);
 }
 

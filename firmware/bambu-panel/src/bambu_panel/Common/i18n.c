@@ -65,6 +65,10 @@ static const i18n_dict_entry_t s_fw_dict[] = {
     { "松开", "Released" },
     { "长按", "Long-press" },
     { "加载中...", "Loading..." },
+    { "正在查找打印机…", "Looking for printer…" },
+    { "等待打印机信息", "Waiting for printer details" },
+    { "正在读取文件…", "Reading files…" },
+    { "选择文件查看详情", "Select a file for details" },
     { "确定", "OK" },
     { "操作完成", "Done" },
     { "操作失败", "Operation failed" },
@@ -164,91 +168,91 @@ const char *tr(const char *zh)
 
 /* ──────────────────── 文案绑定注册表（原地重译） ──────────────────── */
 
+typedef enum {
+    TEXT_LABEL,
+    TEXT_PLACEHOLDER,
+    TEXT_OPTIONS,
+} text_kind_t;
+
 typedef struct {
     lv_obj_t *label;
-    const char *key;     /* 中文键（编译期字符串字面量，无须保活副本） */
+    const char *key;
+    text_kind_t kind;
 } tr_bind_ent_t;
 
 static tr_bind_ent_t s_binds[TR_BIND_MAX];
 
-/** 回收失效槽（label 已删 / 地址被非 label 对象复用）。返回回收条数。
- *  lv_obj_is_valid 遍历屏幕树，只在表满自愈与重译时调用（低频路径）。 */
-static int i18n_bind_gc(void)
+static void unbind_deleted(lv_event_t *event)
 {
-    int freed = 0;
-    for (int i = 0; i < TR_BIND_MAX; i++) {
-        if (!s_binds[i].label) {
-            continue;
-        }
-        /* 须验类型：已删对象的地址被新对象复用时 is_valid 会误判"活着"，
-         * 对非 label 对象 lv_label_set_text = 野写（延迟崩溃，sim 实测段错误） */
-        if (!lv_obj_is_valid(s_binds[i].label) ||
-            !lv_obj_check_type(s_binds[i].label, &lv_label_class)) {
-            s_binds[i].label = NULL;
-            s_binds[i].key = NULL;
-            freed++;
-        }
+    tr_bind_ent_t *entry = lv_event_get_user_data(event);
+    *entry = (tr_bind_ent_t){0};
+}
+
+static void apply_text(const tr_bind_ent_t *entry)
+{
+    const char *text = tr(entry->key);
+    switch (entry->kind) {
+    case TEXT_LABEL:
+        lv_label_set_text(entry->label, text);
+        break;
+    case TEXT_PLACEHOLDER:
+        lv_textarea_set_placeholder_text(entry->label, text);
+        break;
+    case TEXT_OPTIONS: {
+        uint32_t selected = lv_dropdown_get_selected(entry->label);
+        lv_dropdown_set_options(entry->label, text);
+        lv_dropdown_set_selected(entry->label, selected);
+        break;
     }
-    return freed;
+    }
+}
+
+static void bind_text(lv_obj_t *obj, const char *key, text_kind_t kind)
+{
+    if (!obj || !key) return;
+    tr_bind_ent_t next = {obj, key, kind};
+    apply_text(&next);
+    tr_bind_ent_t *free_entry = NULL;
+    for (size_t i = 0; i < TR_BIND_MAX; ++i) {
+        tr_bind_ent_t *entry = &s_binds[i];
+        if (entry->label == obj) {
+            *entry = next;
+            return;
+        }
+        if (!free_entry && !entry->label) free_entry = entry;
+    }
+    if (free_entry && lv_obj_add_event_cb(obj, unbind_deleted, LV_EVENT_DELETE, free_entry)) {
+        *free_entry = next;
+        return;
+    }
+    ESP_LOGW(TAG, "translation binding unavailable: %.24s", key);
 }
 
 void tr_bind(lv_obj_t *label, const char *zh_key)
 {
-    /* 非 label 拒绑：文案已在创建时设好，只是失去重译（降级不崩溃） */
-    if (!label || !zh_key || !lv_obj_check_type(label, &lv_label_class)) {
-        return;
-    }
-    lv_label_set_text(label, tr(zh_key));
+    if (label && lv_obj_check_type(label, &lv_label_class))
+        bind_text(label, zh_key, TEXT_LABEL);
+}
 
-    /* 同 label 换键：复用槽位 */
-    for (int i = 0; i < TR_BIND_MAX; i++) {
-        if (s_binds[i].label == label) {
-            s_binds[i].key = zh_key;
-            return;
-        }
-    }
-    for (int i = 0; i < TR_BIND_MAX; i++) {
-        if (s_binds[i].label == NULL) {
-            s_binds[i].label = label;
-            s_binds[i].key = zh_key;
-            return;
-        }
-    }
-    /* 表满自愈：页面销毁后 dangling 槽堆积是常态（重译才会紧凑），
-     * 先回收再入表——真机菜单页重建实测因此满表（2026-09-26） */
-    if (i18n_bind_gc() > 0) {
-        for (int i = 0; i < TR_BIND_MAX; i++) {
-            if (s_binds[i].label == NULL) {
-                s_binds[i].label = label;
-                s_binds[i].key = zh_key;
-                return;
-            }
-        }
-    }
-    ESP_LOGW(TAG, "tr_bind table full (%d), degrade: %.24s",
-             TR_BIND_MAX, zh_key);
+void tr_bind_placeholder(lv_obj_t *textarea, const char *zh_key)
+{
+    bind_text(textarea, zh_key, TEXT_PLACEHOLDER);
+}
+
+void tr_bind_options(lv_obj_t *dropdown, const char *zh_key)
+{
+    bind_text(dropdown, zh_key, TEXT_OPTIONS);
 }
 
 size_t i18n_retranslate_all(void)
 {
-    size_t n = 0;
-    for (int i = 0; i < TR_BIND_MAX; i++) {
-        if (!s_binds[i].label) {
-            continue;
-        }
-        /* label 可能已被删除：有效性校验（遍历屏幕树），失效项顺带紧凑。
-         * 还须验类型：已删对象的地址被新对象复用时 is_valid 会误判"活着"，
-         * 对非 label 对象 lv_label_set_text = 野写（延迟崩溃，sim 实测段错误） */
-        if (!lv_obj_is_valid(s_binds[i].label) ||
-            !lv_obj_check_type(s_binds[i].label, &lv_label_class)) {
-            s_binds[i].label = NULL;
-            s_binds[i].key = NULL;
-            continue;
-        }
-        lv_label_set_text(s_binds[i].label, tr(s_binds[i].key));
-        n++;
+    size_t count = 0;
+    for (size_t i = 0; i < TR_BIND_MAX; ++i) {
+        if (!s_binds[i].label) continue;
+        apply_text(&s_binds[i]);
+        ++count;
     }
-    return n;
+    return count;
 }
 
 size_t i18n_bind_count(void)

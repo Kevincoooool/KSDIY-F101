@@ -89,21 +89,12 @@ void bambu_status_reset(bambu_status_t *status)
     memset(status, 0, sizeof(*status));
     status->state = BAMBU_PRINT_UNKNOWN;
     status->remaining_minutes = -1;
-    status->ams_active_tray=-1;
-    for(unsigned i=0;i<BAMBU_AMS_TRAYS;++i){status->ams_trays[i].unit_id=-1;status->ams_trays[i].slot_id=-1;status->ams_trays[i].remain_percent=-1;}
+    bambu_filament_reset(status);
 }
 
-bool bambu_status_apply_json(bambu_status_t *status,
-                             const char *json, size_t json_len)
+static bool merge_base(bambu_status_t *status,cJSON *print)
 {
-    if (!status || !json || json_len == 0) return false;
-    cJSON *root = cJSON_ParseWithLength(json, json_len);
-    if (!root) return false;
-    cJSON *print = field(root, "print");
-    if (!cJSON_IsObject(print)) {
-        cJSON_Delete(root);
-        return false;
-    }
+    if(!cJSON_IsObject(print))return false;
 
     bool changed = false;
     cJSON *v = field(print, "gcode_state");
@@ -154,6 +145,14 @@ bool bambu_status_apply_json(bambu_status_t *status,
     if (status->progress_percent < 0) status->progress_percent = 0;
     if (status->progress_percent > 100) status->progress_percent = 100;
     if (changed) status->has_data = true;
+    return changed;
+}
+
+bool bambu_status_apply_json(bambu_status_t *status,const char *json,size_t json_len)
+{
+    if(!status || !json || !json_len)return false;
+    cJSON *root=cJSON_ParseWithLength(json,json_len);
+    bool changed=merge_base(status,field(root,"print"));
     cJSON_Delete(root);
     return changed;
 }
@@ -197,6 +196,16 @@ static void merge_hms(cJSON *print, bambu_status_t *status, bool *changed)
     if (!cJSON_IsArray(arr)) {
         return;
     }
+    status->mqtt_verify_failed = false;
+    cJSON *item;
+    cJSON_ArrayForEach(item, arr) {
+        cJSON *a = field(item, "attr"), *c = field(item, "code");
+        if (cJSON_IsNumber(a) && cJSON_IsNumber(c) &&
+            a->valuedouble == 0x05000500 && c->valuedouble == 0x00010007) {
+            status->mqtt_verify_failed = true;
+            break;
+        }
+    }
     int n = cJSON_GetArraySize(arr);
     if (n <= 0) {
         status->hms_count = 0;
@@ -219,13 +228,229 @@ static void merge_hms(cJSON *print, bambu_status_t *status, bool *changed)
     *changed = true;
 }
 
+static void merge_color(char dst[9], cJSON *tray)
+{
+    cJSON *v=field(tray,"tray_color");
+    if(!v || (cJSON_IsString(v) && !v->valuestring[0])){
+        cJSON *alt=cJSON_GetArrayItem(field(tray,"cols"),0);
+        if(alt)v=alt;
+    }
+    if(!v)return;
+    const char *s=cJSON_IsString(v)?v->valuestring:"";
+    size_t len=strlen(s);
+    dst[0]=0;
+    if(len!=6 && len!=8)return;
+    for(size_t i=0;i<len;i++)if(!isxdigit((unsigned char)s[i]))return;
+    memcpy(dst,s,len+1);
+}
+
+void bambu_filament_reset(bambu_status_t *s)
+{
+    bambu_filament_report_t *r=&s->filament;
+    memset(r,0,sizeof(*r));
+    s->ams_tray_count=0;s->ams_installed=false;
+    memset(s->ams_trays,0,sizeof(s->ams_trays));
+    for(unsigned i=0;i<BAMBU_AMS_TRAYS;i++)
+        s->ams_trays[i].unit_id=s->ams_trays[i].slot_id=s->ams_trays[i].remain_percent=-1;
+    s->ams_active_tray=r->legacy_now=r->legacy_target=r->legacy_stat=-1;
+    for(int i=0;i<2;i++)r->tool[i]=(bambu_extruder_report_t){-1,-1,-1};
+}
+
+/* Studio DevExtruderSystem.cpp ParseV1_0 / ParseV2_0. 255 is unload
+ * in V1, but (255,0) selects the external spool in V2. */
+static int slot_key(int raw,bool packed)
+{
+    if(raw<0 || raw>(packed?65535:255))return BAMBU_SLOT_UNKNOWN;
+    if(!packed){
+        if(raw==255)return BAMBU_SLOT_EMPTY;
+        if(raw==254)return 255;
+        return raw<64 || (raw>=128 && raw<=135)?raw:BAMBU_SLOT_UNKNOWN;
+    }
+    int unit=raw>>8,slot=raw&255;
+    if(slot>=254)return BAMBU_SLOT_EMPTY;
+    if(unit>=254 || (unit>=128 && unit<=135))return unit;
+    return unit<16 && slot<4?unit*4+slot:BAMBU_SLOT_UNKNOWN;
+}
+
+static const char *slot_color(const bambu_status_t *s,int key)
+{
+    if(key==254 || key==255)return s->filament.ext_color[255-key];
+    if(key>=128 && key<=135)return s->filament.ht_color[key-128];
+    for(int i=0;key>=0 && i<BAMBU_AMS_TRAYS;i++){
+        const bambu_ams_tray_t *t=&s->ams_trays[i];
+        if(t->unit_id==key/4 && t->slot_id==key%4)return t->color_hex;
+    }
+    return "";
+}
+
+void bambu_filament_view(const bambu_status_t *s,bambu_filament_view_t *v)
+{
+    const bambu_filament_report_t *r=&s->filament;
+    bool legacy=(r->legacy_stat>>8)==1;
+    /* state[19] is busy, [18:15] selects the loading extruder (not
+     * necessarily the printing one at [7:4]). Keep tools separate. */
+    bool busy=r->have_state && ((r->tool_state>>19)&1);
+    unsigned id=(r->tool_state>>(busy?15:4))&15;
+    if(!r->have_state && r->tools_seen==2)id=1;
+    if(id>=2 && (r->tool_state&15)==1)id=0;
+    if(!r->have_state)for(int i=0;i<2;i++)
+        if((r->tool[i].stat>>8)==1){id=i;busy=true;break;}
+    bool changing=busy || legacy || r->stage_change;
+    if((r->legacy_stat>>8)==7)changing=false;
+    const bambu_extruder_report_t *ex=id<2 && (r->tools_seen&(1u<<id))?&r->tool[id]:NULL;
+    int now=ex && ex->now!=-1?ex->now:r->legacy_now;
+    int target=ex && ex->target!=-1?ex->target:r->legacy_target;
+    if(r->substep<r->target_count && (r->multi || target==BAMBU_SLOT_UNKNOWN)
+       && r->targets[r->substep]!=BAMBU_SLOT_UNKNOWN && target!=BAMBU_SLOT_EMPTY)
+        target=r->targets[r->substep];
+    unsigned step=legacy?(r->legacy_stat&255):0;
+    if(legacy && step==6)step=target>=254?8:5;
+    if(legacy && step==11)step=8;
+    if(ex && ex->stat>=0 && (busy || (ex->stat>>8)==1 || (changing && ex->stat<256)) && (ex->stat&255))
+        step=ex->stat&255;
+    *v=(bambu_filament_view_t){.busy=changing,.step=changing && step<=18?step:0,
+                              .now=now,.target=changing?target:BAMBU_SLOT_UNKNOWN};
+    if(v->step)for(int i=0;i<r->count;i++){
+        if(v->step!=r->sequence[i])continue;
+        if(v->index){v->index=v->total=0;break;} /* repeated steps are ambiguous */
+        v->index=i+1;v->total=r->count;
+    }
+    snprintf(v->color[0],9,"%s",slot_color(s,now));
+    snprintf(v->color[1],9,"%s",slot_color(s,v->target));
+}
+
+static bool merge_slot(cJSON *obj,const char *name,int16_t *dst,bool packed)
+{
+    int v;
+    cJSON *j=field(obj,name);
+    if(!j)return false;
+    if(json_int(j,&v))*dst=slot_key(v,packed);
+    else *dst=BAMBU_SLOT_UNKNOWN;
+    return true;
+}
+
+bool bambu_merge_filament(bambu_status_t *s,cJSON *print)
+{
+    bambu_filament_report_t *r=&s->filament;
+    cJSON *ams=field(print,"ams");
+    /* Bambuddy flattens tray_now/tray_tar into the status object. */
+    if(!cJSON_IsObject(ams))ams=print;
+    bool changed=false;
+    int n;
+    bool was_stage=r->stage_change;
+    bool has_stage=json_int(field(print,"stg_cur"),&n);
+    if(has_stage){r->stage_change=n==4;changed=true;}
+    bool has_legacy=json_int(field(print,"ams_status"),&n);
+    if(has_legacy){r->legacy_stat=n&0x7fff;changed=true;}
+    changed|=merge_slot(ams,"tray_now",&r->legacy_now,false);
+    changed|=merge_slot(ams,"tray_tar",&r->legacy_target,false);
+    cJSON *virt=field(print,"vir_slot"),*it;
+    if(cJSON_IsArray(virt)){
+        if(!cJSON_GetArraySize(virt))memset(r->ext_color,0,sizeof(r->ext_color));
+        cJSON_ArrayForEach(it,virt){
+            if(!json_int(field(it,"id"),&n) || n<0 || n>65535)continue;
+            n=(n>>8)+(n&255);
+            if(n==255)merge_color(r->ext_color[0],it);
+            else if(n==254)merge_color(r->ext_color[1],it);
+        }
+        changed=true;
+    }else if(field(print,"vt_tray")){
+        merge_color(r->ext_color[0],field(print,"vt_tray"));changed=true;
+    }
+    /* DevMcTask + DevFilaSystem: slots are per subtask. Use a sequence
+     * only when the printer supplied it, never invent a progress %. */
+    cJSON *task=field(print,"mc_task");
+    if(json_int(field(task,"id"),&n)){
+        r->multi=n==1;
+        if(!r->multi)r->substep=0;
+        changed=true;
+    }
+    if(json_int(field(task,"step"),&n)){
+        unsigned sub=(n>>8)&255;
+        if(sub!=r->substep)r->count=0;
+        r->substep=sub;changed=true;
+    }
+    cJSON *slots=field(ams,"csl");
+    if(!slots)slots=field(ams,"cs");
+    if(cJSON_IsArray(slots)){
+        r->target_count=0;
+        cJSON_ArrayForEach(it,slots){
+            if(r->target_count>=16)break;
+            r->targets[r->target_count++]=json_int(it,&n)?slot_key(n,true):BAMBU_SLOT_UNKNOWN;
+        }
+        changed=true;
+    }
+    cJSON *seq=r->multi?cJSON_GetArrayItem(field(ams,"cfs_m"),r->substep):NULL;
+    if(!seq)seq=field(ams,"cfs");
+    if(cJSON_IsArray(seq)){
+        r->count=0;
+        cJSON_ArrayForEach(it,seq){
+            if(!json_int(it,&n) || n<1 || n>18 || r->count>=sizeof(r->sequence)){r->count=0;break;}
+            r->sequence[r->count++]=n;
+        }
+        changed=true;
+    }
+    cJSON *ex=field(field(print,"device"),"extruder");
+    bool has_state=json_int(field(ex,"state"),&n) && n>=0;
+    if(has_state){
+        r->tool_state=(uint32_t)n;r->have_state=true;changed=true;
+        if((n&15)==1){
+            r->tools_seen&=1;
+            r->tool[1]=(bambu_extruder_report_t){-1,-1,-1};
+        }
+    }
+    cJSON *list=field(ex,"info");
+    if(cJSON_IsArray(list) && !cJSON_GetArraySize(list)){
+        r->tools_seen=0;
+        for(int i=0;i<2;i++)r->tool[i]=(bambu_extruder_report_t){-1,-1,-1};
+        changed=true;
+    }
+    cJSON_ArrayForEach(it,list){
+        int id;
+        if(!json_int(field(it,"id"),&id) || id<0 || id>1)continue;
+        r->tools_seen|=1u<<id;
+        bambu_extruder_report_t *tool=&r->tool[id];
+        changed|=merge_slot(it,"snow",&tool->now,true);
+        changed|=merge_slot(it,"star",&tool->target,true);
+        if(json_int(field(it,"stat"),&n)){tool->stat=n&0x7fff;changed=true;}
+    }
+    /* A completed transition must not reappear on the next temperature
+     * patch. Preserve the loaded slot, clear only transient information. */
+    bool ended=has_state && !(r->tool_state&(1u<<19));
+    bool explicit_busy=(has_state && !ended) || (has_legacy && (r->legacy_stat>>8)==1);
+    cJSON *state=field(print,"gcode_state");
+    bool terminal=cJSON_IsString(state) && (s->state==BAMBU_PRINT_FINISHED || s->state==BAMBU_PRINT_FAILED ||
+                   (s->state==BAMBU_PRINT_IDLE && r->stage_change));
+    if(terminal && !has_state && !has_legacy)r->stage_change=false;
+    if(!explicit_busy && (ended || (has_legacy && !(r->tool_state&(1u<<19))) || terminal ||
+                          (has_stage && was_stage && !r->stage_change))){
+        if(!has_stage || terminal)r->stage_change=false;
+        if(!has_legacy)r->legacy_stat=-1;
+        r->tool_state&=~(1u<<19);
+        for(int i=0;i<2;i++)r->tool[i].stat=-1;
+        changed=true;
+    }
+    if(changed){
+        bambu_filament_view_t view;
+        bambu_filament_view(s,&view);
+        s->ams_active_tray=view.now;
+        if(!view.busy && (ended || has_legacy || has_stage || terminal)){
+            for(int i=0;i<2;i++)r->tool[i].stat=-1;
+            r->legacy_target=-1;
+            r->count=r->target_count=r->substep=0;r->multi=false;
+            for(int i=0;i<2;i++)r->tool[i].target=-1;
+        }
+    }
+    return changed;
+}
+
 static void merge_ams(cJSON *print,bambu_status_t *status,bool *changed)
 {
     cJSON *ams=field(print,"ams");if(!cJSON_IsObject(ams))return;
-    int now;
-    if(json_int(field(ams,"tray_now"),&now)){status->ams_active_tray=now;*changed=true;}
+
     cJSON *units=field(ams,"ams");if(!cJSON_IsArray(units))return;
     if(!cJSON_GetArraySize(units)){
+        memset(status->filament.ht_color,0,sizeof(status->filament.ht_color));
         memset(status->ams_trays,0,sizeof(status->ams_trays));
         for(unsigned i=0;i<BAMBU_AMS_TRAYS;++i){status->ams_trays[i].unit_id=-1;status->ams_trays[i].slot_id=-1;status->ams_trays[i].remain_percent=-1;}
         status->ams_installed=false;status->ams_tray_count=0;*changed=true;return;
@@ -233,7 +458,14 @@ static void merge_ams(cJSON *print,bambu_status_t *status,bool *changed)
     status->ams_installed=true;
     cJSON *unit;
     cJSON_ArrayForEach(unit,units){
-        int uid;if(!json_int(field(unit,"id"),&uid) || uid<0 || uid>15)continue;
+        int uid;if(!json_int(field(unit,"id"),&uid) || uid<0)continue;
+        if(uid>=128 && uid<=135){
+            cJSON *first=cJSON_GetArrayItem(field(unit,"tray"),0);
+            if(!first || !first->child || !first->child->next)status->filament.ht_color[uid-128][0]=0;
+            else merge_color(status->filament.ht_color[uid-128],first);
+            continue;
+        }
+        if(uid>15)continue;
         cJSON *trays=field(unit,"tray"),*tr;
         if(!cJSON_IsArray(trays))continue;
         cJSON_ArrayForEach(tr,trays){
@@ -243,9 +475,12 @@ static void merge_ams(cJSON *print,bambu_status_t *status,bool *changed)
             if(!target)for(unsigned i=0;i<BAMBU_AMS_TRAYS;++i)if(status->ams_trays[i].unit_id<0){target=&status->ams_trays[i];break;}
             if(!target)continue;
             target->unit_id=uid;target->slot_id=sid;snprintf(target->tray_id,sizeof(target->tray_id),"%d",sid);
-            cJSON *type=field(tr,"tray_type"),*color=field(tr,"tray_color");
+            cJSON *type=field(tr,"tray_type");
             if(cJSON_IsString(type) && type->valuestring){snprintf(target->type,sizeof(target->type),"%s",type->valuestring);target->present=type->valuestring[0]!=0;}
-            if(cJSON_IsString(color) && color->valuestring)snprintf(target->color_hex,sizeof(target->color_hex),"%s",color->valuestring);
+            merge_color(target->color_hex,tr);
+            if((cJSON_IsString(type) && !target->present) || !tr->child->next){
+                target->present=false;target->type[0]=target->color_hex[0]=0;target->remain_percent=-1;
+            }
             int remain;if(json_int(field(tr,"remain"),&remain))target->remain_percent=remain>=0&&remain<=100?remain:-1;
         }
     }
@@ -261,7 +496,7 @@ bool bambu_status_apply_report_json(bambu_status_t *status,
         return false;
     }
 
-    bool changed = bambu_status_apply_json(status, json, json_len);
+    bool changed = false;
 
     cJSON *root = cJSON_ParseWithLength(json, json_len);
     if (!root) {
@@ -270,6 +505,7 @@ bool bambu_status_apply_report_json(bambu_status_t *status,
 
     cJSON *print = field(root, "print");
     if (cJSON_IsObject(print)) {
+        changed=merge_base(status,print);
         merge_fun_caps(print, status, &changed);
         changed |= merge_int(print, "spd_lvl", &status->speed_level);
         changed |= merge_int(print, "spd_mag", &status->speed_mag);
@@ -286,6 +522,7 @@ bool bambu_status_apply_report_json(bambu_status_t *status,
         merge_lights(print, status, &changed);
         merge_hms(print, status, &changed);
         merge_ams(print, status, &changed);
+        changed |= bambu_merge_filament(status,print);
     }
 
     bool printer_changed=changed;

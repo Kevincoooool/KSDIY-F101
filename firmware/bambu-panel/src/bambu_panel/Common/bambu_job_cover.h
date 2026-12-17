@@ -20,6 +20,10 @@ typedef struct bambu_job_cover bambu_job_cover_t;
 bambu_job_cover_t *bambu_job_cover_create(lv_obj_t *img, lv_obj_t *lbl_ph);
 void bambu_job_cover_destroy(bambu_job_cover_t *c);
 
+/** 离开页面时取消在途下载，保留已显示的封面。 */
+void bambu_job_cover_cancel(bambu_job_cover_t *c);
+void bambu_job_cover_set_standby(bool standby);
+
 /** 页面销毁前调用：作废在途 worker */
 void bambu_job_cover_invalidate(bambu_job_cover_t *c);
 

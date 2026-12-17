@@ -36,6 +36,34 @@ typedef struct {
     char tray_id[4];
 } bambu_ams_tray_t;
 
+/* Standard AMS uses unit*4+slot. HT uses 128..135, external spools
+ * use 254/255. Empty/unload is distinct from a missing report. */
+enum { BAMBU_SLOT_UNKNOWN = -1, BAMBU_SLOT_EMPTY = -2 };
+typedef struct {
+    int16_t now, target, stat;
+} bambu_extruder_report_t;
+
+typedef struct {
+    int16_t legacy_now, legacy_target, legacy_stat;
+    bambu_extruder_report_t tool[2];
+    uint32_t tool_state;
+    bool have_state, stage_change;
+    uint8_t tools_seen;
+    int16_t targets[16];
+    uint8_t target_count, substep;
+    bool multi;
+    uint8_t sequence[20], count;
+    char ext_color[2][9];
+    char ht_color[8][9];
+} bambu_filament_report_t;
+
+typedef struct {
+    bool busy;
+    uint8_t step, index, total;
+    int16_t now, target;
+    char color[2][9];
+} bambu_filament_view_t;
+
 typedef struct {
     bool has_data;
     bambu_print_state_t state;
@@ -59,6 +87,7 @@ typedef struct {
     int big_fan1_pct;
     int big_fan2_pct;
     uint32_t print_error;
+    bool mqtt_verify_failed;
     int hms_count;
     char hms_summary[80];  /* 首条 HMS 或条数摘要 */
     bool chamber_light_on;
@@ -67,6 +96,7 @@ typedef struct {
     int ams_tray_count;
     bool ams_installed;
     int ams_active_tray;
+    bambu_filament_report_t filament;
     char fw_version[32];
     char fw_machine[32];
     /** print.fun 十六进制能力串（report 合并）；对齐 Bambu Studio DevUtil::get_flag_bits */
@@ -76,6 +106,10 @@ typedef struct {
     bool cap_mqtt_bed_temp;   /* fun bit 39 → set_bed_temp */
 } bambu_status_t;
 
+void bambu_filament_reset(bambu_status_t *s);
+void bambu_filament_view(const bambu_status_t *s, bambu_filament_view_t *view);
+struct cJSON;
+bool bambu_merge_filament(bambu_status_t *s, struct cJSON *print);
 void bambu_status_reset(bambu_status_t *status);
 bool bambu_status_apply_json(bambu_status_t *status,
                              const char *json, size_t json_len);

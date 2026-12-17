@@ -21,14 +21,25 @@
 extern "C" {
 #endif
 
+enum {
+    SCREEN_IDLE_OFF,
+    SCREEN_IDLE_30S,
+    SCREEN_IDLE_1M,
+    SCREEN_IDLE_3M,
+    SCREEN_IDLE_5M,
+    SCREEN_IDLE_COUNT,
+};
+
 typedef struct {
     uint8_t brightness;   /* 背光亮度 30..255 */
     uint8_t theme;        /* 配色模式: 0=深色 1=亮色 (ui_theme_mode_t) */
     uint8_t language;     /* 界面语言: 0=中文 1=English (app_lang_t) */
+    uint8_t screen_idle;  /* SCREEN_IDLE_* 自动息屏选项 */
     uint8_t rotation;     /* 屏幕方向: 0=竖屏 1=横屏90° 2=竖屏180° 3=横屏270°（显示与触摸同步，重启生效） */
     uint8_t voice;        /* 语音提示开关 */
     uint8_t touch_sound;  /* 触摸反馈音开关 */
     uint8_t volume;       /* 扬声器音量 0..100（ES8311 DAC，全局生效） */
+    uint8_t deep_panel_off; /* 深度省电：息屏 2 分钟后关闭面板，仅电源键唤醒 */
 } app_settings_t;
 
 /** 载入配置（首次调用从 NVS 读取并钳位，之后幂等） */
@@ -43,9 +54,12 @@ void settings_apply_brightness(uint8_t level); /* 拖动预览：内存+背光�
 void settings_set_brightness(uint8_t level);   /* 落盘（松手时调用一次） */
 void settings_set_theme(uint8_t mode);         /* 运行时切换由 UI 层应用 */
 void settings_set_language(uint8_t lang);      /* 运行时切换由 UI 层应用 */
+void settings_set_screen_idle(uint8_t choice);
+uint32_t settings_screen_idle_timeout(void);
 void settings_set_rotation(uint8_t mode);      /* 0..3（×90°），重启后生效 */
 void settings_set_voice(uint8_t enable);
 void settings_set_touch_sound(uint8_t enable);
+void settings_set_deep_panel_off(uint8_t enable);
 void settings_apply_volume(uint8_t vol);   /* 拖动预览：内存+DAC，不写 NVS */
 void settings_set_volume(uint8_t vol);     /* 落盘（松手时调用一次） */
 

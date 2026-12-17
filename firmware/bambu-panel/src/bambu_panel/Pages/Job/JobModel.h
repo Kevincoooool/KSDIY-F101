@@ -23,10 +23,12 @@ typedef struct {
     bool can_resume;
     bool can_cancel;
     bool job_active;
+    bool recent_finished;
     bool paused;
     bool printing;
     bool chamber_light_on;
     bool work_light_on;
+    bool remote;          /* status and controls through Bambuddy (LAN unreachable) */
 
     /* 模型封面拉取线索（断连分支恒为零） */
     char gcode_file[96];  /* gcode_file 原文（X1 为 /data/… ramdisk，仅作回退候选） */
@@ -34,3 +36,5 @@ typedef struct {
 } JobModel_t;
 
 void JobModel_GetSnapshot(JobModel_t *out, const char *cloud_serial);
+/* Same rule as Home: no cloud selection, LAN printer down, Bambuddy online with status. */
+bool JobModel_IsRemote(const char *cloud_serial);

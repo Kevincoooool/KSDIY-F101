@@ -64,18 +64,18 @@ const char *tr(const char *zh);
  * i18n_retranslate_all() 走注册表原地重设 label 文本 —— 滚动位置、
  * 输入内容、控件状态全保留（对比 pm_reload 整页重建）。
  *
- * - 绑定表为静态定长（TR_BIND_MAX），零堆分配；满了先回收失效槽
- *   （label 已删的条目）再降级为仅设文案（LOGW）
- * - label 删除后注册项自动失效（重译时 lv_obj_is_valid 校验并紧凑）
+ * - 绑定表为静态定长，控件删除时释放条目
  * - 同一 label 重复 bind = 覆盖旧键
  * - 动态拼接文案（snprintf 等）不适配绑定表：页面用 page_t.on_language
  *   钩子自行重算
  * - LVGL 任务调用（View 构建天然满足）
  */
-#define TR_BIND_MAX 384
+#define TR_BIND_MAX 512
 
 /** 设文案并登记绑定（label 须为 lv_label）；同 label 重复调用换键 */
 void tr_bind(lv_obj_t *label, const char *zh_key);
+void tr_bind_placeholder(lv_obj_t *textarea, const char *zh_key);
+void tr_bind_options(lv_obj_t *dropdown, const char *zh_key);
 
 /** 按注册表原地重设全部绑定文案（LVGL 任务；pm_retranslate 自动调用）。
  *  返回实际重设条数（失效项顺带清理）。 */

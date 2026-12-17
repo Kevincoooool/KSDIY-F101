@@ -70,12 +70,12 @@ int ui_land_gap(void)
 
 lv_coord_t ui_land_btn_h(void)
 {
-    return ui_screen_is_landscape() ? 38 : UI_BTN_H;
+    return ui_screen_is_landscape() ? 42 : UI_BTN_H;
 }
 
 lv_coord_t ui_land_btn_h_sm(void)
 {
-    return ui_screen_is_landscape() ? 32 : UI_BTN_H_SM;
+    return ui_screen_is_landscape() ? 40 : UI_BTN_H_SM;
 }
 
 lv_coord_t ui_land_input_h(void)

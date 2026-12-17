@@ -29,6 +29,7 @@ typedef struct {
     char gcode_file[96];
     char task_name[96];
     uint32_t owner_id;
+    bool cancelled;
 } cover_req_t;
 
 typedef struct cover_done {
@@ -38,6 +39,7 @@ typedef struct cover_done {
     size_t len;
     lv_image_dsc_t dsc;
     uint32_t owner_id;
+    cover_req_t *request;
 } cover_done_t;
 
 struct bambu_job_cover {
@@ -45,10 +47,8 @@ struct bambu_job_cover {
     lv_obj_t *lbl_ph;
     cover_done_t *cover;
     char cover_key[384];
-    bool cover_busy;
     char request_key[384];
     uint32_t retry_at;
-    uint32_t busy_since;
     uint32_t cover_gen;
     uint32_t id;
     struct bambu_job_cover *next;
@@ -57,6 +57,54 @@ struct bambu_job_cover {
 /* UI-thread registry: workers retain only an ID, including across theme rebuilds. */
 static bambu_job_cover_t *s_live_covers;
 static uint32_t s_next_cover_id;
+
+/* Home and Camera share one download slot. Keep it until the worker has
+ * released the connection, even when its page has already gone away. */
+static cover_req_t *s_cover_request;
+static bool s_cover_standby;
+
+static bool cover_download_available(void)
+{
+    taskENTER_CRITICAL();
+    bool available = !s_cover_standby && !s_cover_request;
+    taskEXIT_CRITICAL();
+    return available;
+}
+
+static bool cover_request_cancelled(void *context)
+{
+    const cover_req_t *request = context;
+    taskENTER_CRITICAL();
+    bool cancelled = request->cancelled;
+    taskEXIT_CRITICAL();
+    return cancelled;
+}
+
+static void cover_request_release(cover_req_t *request)
+{
+    if (!request) return;
+    taskENTER_CRITICAL();
+    if (s_cover_request == request) s_cover_request = NULL;
+    taskEXIT_CRITICAL();
+    free(request);
+}
+
+void bambu_job_cover_cancel(bambu_job_cover_t *c)
+{
+    if (!c) return;
+    taskENTER_CRITICAL();
+    if (s_cover_request && s_cover_request->owner_id == c->id)
+        s_cover_request->cancelled = true;
+    taskEXIT_CRITICAL();
+}
+
+void bambu_job_cover_set_standby(bool standby)
+{
+    taskENTER_CRITICAL();
+    s_cover_standby = standby;
+    if (standby && s_cover_request) s_cover_request->cancelled = true;
+    taskEXIT_CRITICAL();
+}
 
 static void cover_free_png(bambu_job_cover_t *c)
 {
@@ -108,14 +156,16 @@ static void cover_ui_done(void *p)
 {
     cover_done_t *done = p;
     if (!done) return;
+    bool cancelled = done->request && cover_request_cancelled(done->request);
+    cover_request_release(done->request);
+    done->request = NULL;
     bambu_job_cover_t *c = s_live_covers;
     while (c && c->id != done->owner_id) c = c->next;
-    if (!c || done->gen != c->cover_gen) {
+    if (cancelled || !c || done->gen != c->cover_gen) {
         free(done->png);
         free(done);
         return;
     }
-    c->cover_busy = false;
     if (!done->png) {
         c->retry_at = lv_tick_get() + 15000;
         free(done);
@@ -184,9 +234,10 @@ static void cover_worker(void *arg)
 {
     cover_req_t *req = arg;
     cover_done_t *done = calloc(1, sizeof(*done));
-    uint8_t *buf = heap_caps_malloc(COVER_BUF_SZ, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (done) done->owner_id = req->owner_id;
-    if (done && buf) {
+    uint8_t *buf = NULL;
+    if (done && !cover_request_cancelled(req))
+        buf = heap_caps_malloc(COVER_BUF_SZ, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf) {
         bambu_lan_config_t cfg;
         memset(&cfg, 0, sizeof(cfg));
         if (bambu_service_copy_lan_config(&cfg) != ESP_OK) {
@@ -199,8 +250,9 @@ static void cover_worker(void *arg)
         cover_push_name(cands, &nc, req->gcode_file);
 
         static const char dirs[2][8] = { "cache", "" };
+        bambu_ftp_cancel_t cancel = {cover_request_cancelled, req};
         for (int i = 0; i < nc && !done->png; i++) {
-            for (int d = 0; d < 2 && !done->png; d++) {
+            for (int d = 0; d < 2 && !done->png && !cover_request_cancelled(req); d++) {
                 char rel[2 * BAMBU_FTP_NAME_MAX + 8];
                 size_t pos = 0;
                 if (dirs[d][0]) {
@@ -216,8 +268,9 @@ static void cover_worker(void *arg)
                 memcpy(rel + pos, cands[i], sl);
                 rel[pos + sl] = 0;
                 size_t len = 0;
-                if (bambu_ftp_fetch_cover(&cfg, rel, req->plate_idx, buf, COVER_BUF_SZ,
-                                          &len) == ESP_OK && len >= 32) {
+                if (bambu_ftp_fetch_cover_cancellable(&cfg, rel, req->plate_idx, buf,
+                                                       COVER_BUF_SZ, &len, &cancel) == ESP_OK &&
+                    len >= 32 && !cover_request_cancelled(req)) {
                     uint8_t *exact = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
                     if (exact) {
                         memcpy(exact, buf, len);
@@ -230,8 +283,7 @@ static void cover_worker(void *arg)
     }
     /* Release the 192 KB network buffer before allocating the bounded decoder. */
     free(buf);
-    buf = NULL;
-    if (done && done->png) {
+    if (done && done->png && !cover_request_cancelled(req)) {
         bambu_cover_pixels_t pixels;
         int rc = bambu_cover_png_decode(done->png, done->len, 160, &pixels);
         free(done->png);
@@ -253,19 +305,22 @@ static void cover_worker(void *arg)
         }
     }
     if (done) {
+        done->owner_id = req->owner_id;
         done->gen = req->gen;
+        done->request = req;
         snprintf(done->key, sizeof(done->key), "%s|%s|%d", req->task_name, req->gcode_file,
                  req->plate_idx);
         if (!done->png) {
             ESP_LOGD(TAG, "cover miss plate=%d", req->plate_idx);
         }
-        if (!ui_post(cover_ui_done, done)) {
-            free(done->png);
-            free(done);
+        if (ui_post(cover_ui_done, done)) {
+            vTaskDelete(NULL);
+            return;
         }
+        free(done->png);
+        free(done);
     }
-    free(buf);
-    free(req);
+    cover_request_release(req);
     vTaskDelete(NULL);
 }
 
@@ -305,8 +360,8 @@ void bambu_job_cover_invalidate(bambu_job_cover_t *c)
     if (!c) {
         return;
     }
+    bambu_job_cover_cancel(c);
     c->cover_gen++;
-    c->cover_busy = false;
     c->cover_key[0] = 0;
     c->request_key[0] = 0;
     c->retry_at = 0;
@@ -349,11 +404,9 @@ void bambu_job_cover_maybe_fetch(bambu_job_cover_t *c, bool job_active,
         snprintf(c->request_key, sizeof(c->request_key), "%s", key);
     }
     if (strcmp(key, c->cover_key) == 0) return;
-    if (c->cover_busy && (uint32_t)(now - c->busy_since) < 45000) return;
     if (c->retry_at && (int32_t)(now - c->retry_at) < 0) return;
-    c->cover_busy = false; /* also recovers a failed UI dispatch */
-    c->retry_at = 0;
-    cover_req_t *req = malloc(sizeof(*req));
+    if (!cover_download_available()) return;
+    cover_req_t *req = calloc(1, sizeof(*req));
     if (!req) {
         return;
     }
@@ -362,10 +415,15 @@ void bambu_job_cover_maybe_fetch(bambu_job_cover_t *c, bool job_active,
     req->plate_idx = plate_idx;
     snprintf(req->task_name, sizeof(req->task_name), "%s", task_name);
     snprintf(req->gcode_file, sizeof(req->gcode_file), "%s", gcode);
-    c->cover_busy = true;
-    c->busy_since = now;
-    if (xTaskCreate(cover_worker, "bambu_cover", BAMBU_FTP_TASK_STACK, req, 5, NULL) != pdPASS) {
-        c->cover_busy = false;
+    taskENTER_CRITICAL();
+    bool start = !s_cover_standby && !s_cover_request;
+    if (start) s_cover_request = req;
+    taskEXIT_CRITICAL();
+    if (!start) {
         free(req);
+        return;
     }
+    c->retry_at = 0;
+    if (xTaskCreate(cover_worker, "bambu_cover", BAMBU_FTP_TASK_STACK, req, 5, NULL) != pdPASS)
+        cover_request_release(req);
 }

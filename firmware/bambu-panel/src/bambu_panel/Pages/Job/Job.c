@@ -2,11 +2,16 @@
 #include "Job.h"
 #include "JobModel.h"
 #include "JobView.h"
+#include "Print.h"
 
 #include "bambu_camera.h"
 #include "bambu_job_cover.h"
 #include "bambu_preview.h"
+#include "bambu_scroll.h"
+#include "ui_screen.h"
 #include "bambu_service.h"
+#include "bambuddy.h"
+#include "Remote.h"
 #include "HAL_SD.h"
 #include "ui_modal.h"
 #include <time.h>
@@ -15,7 +20,6 @@
 #include "ui_dispatch.h"
 
 #include "esp_err.h"
-#include "sdkconfig.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -27,6 +31,7 @@
 typedef struct {
     JobView_t view;
     lv_timer_t *timer;
+    char camera_message[96];
 
     bambu_job_cover_t *job_cover;
 } job_presenter_t;
@@ -45,21 +50,45 @@ static void set_enabled(lv_obj_t *button, bool enabled)
     else lv_obj_add_state(button, LV_STATE_DISABLED);
 }
 
-static void job_update_preview(void)
+#define JOB_REMOTE_CAMERA_MS 1500
+
+static uint32_t job_update_preview(void)
 {
     bambu_lan_config_t cfg;
     const char *serial = ui_bambu_media_cloud_serial();
-    char message[96];
-    if (ui_bambu_copy_media_config(serial, &cfg)) {
+    char *message = s_job.camera_message;
+    const size_t message_size = sizeof(s_job.camera_message);
+    uint32_t interval = 600;
+    bool configure = false;
+    if (JobModel_IsRemote(serial)) {
+        /* No LAN path to the printer: Bambuddy snapshots, about one every 2 s. */
+        bambu_cam_state_t state;
+        bambu_preview_open_remote(s_job.view.img_cam, JOB_REMOTE_CAMERA_MS);
+        bool visible = bambu_preview_update(s_job.view.img_cam, &state, message, message_size);
+        if (visible && !message[0]) strlcpy(message, "远程画面", message_size);   /* the title names Bambuddy */
+        interval = visible ? 400 : 150;
+    } else if (ui_bambu_media_is_resolving()) {
+        bambu_preview_close(s_job.view.img_cam);
+        strlcpy(message, "正在查找打印机…", message_size);
+        interval = 240;
+    } else if (ui_bambu_copy_media_config(serial, &cfg)) {
         bambu_cam_state_t state;
         bambu_preview_open(s_job.view.img_cam, &cfg);
-        bambu_preview_update(s_job.view.img_cam, &state, message, sizeof(message));
+        bool visible = bambu_preview_update(s_job.view.img_cam, &state, message, message_size);
+        configure = !visible && state == BAMBU_CAM_ERROR;
+        if (visible) interval = bambu_model_camera_rtsp(cfg.model)?25:400;
+        else if (state == BAMBU_CAM_CONNECTING || state == BAMBU_CAM_STREAMING) interval = 120;
     } else {
         bambu_preview_close(s_job.view.img_cam);
-        strlcpy(message, serial ? "当前打印机暂无局域网画面" : "请先连接打印机", sizeof(message));
+        const char *status = serial ? "当前打印机暂无局域网画面" : "请先连接打印机";
+        strlcpy(message, status, message_size);
+        configure = true;
     }
+    lv_obj_set_flag(s_job.view.btn_connect, LV_OBJ_FLAG_HIDDEN,
+                    !configure || s_job.view.fullscreen);
     memset(&cfg, 0, sizeof(cfg));
     update_label(s_job.view.lbl_cam_status, tr(message));
+    return interval;
 }
 
 static void job_refresh(void)
@@ -72,8 +101,11 @@ static void job_refresh(void)
     update_label(v->lbl_camera_name, m.mode_text[0] ? m.mode_text : tr("实时相机"));
     update_label(v->lbl_file, m.file_name);
     update_label(v->lbl_layer, m.layer_line);
-    update_label(v->lbl_elapsed, m.elapsed_text);
-    update_label(v->lbl_remaining, m.remaining_text);
+    char time_line[48];
+    snprintf(time_line, sizeof(time_line), "%s %s", tr("已用"), m.elapsed_text);
+    update_label(v->lbl_elapsed, time_line);
+    snprintf(time_line, sizeof(time_line), "%s %s", tr("剩余"), m.remaining_text);
+    update_label(v->lbl_remaining, time_line);
     update_label(v->lbl_nozzle, m.nozzle_text);
     update_label(v->lbl_bed, m.bed_text);
     update_label(v->lbl_chamber, m.chamber_text);
@@ -100,11 +132,11 @@ static void job_refresh(void)
     set_enabled(v->btn_pause, m.can_pause || m.can_resume);
     set_enabled(v->btn_cancel, m.can_cancel);
     set_enabled(v->btn_light, m.can_control);
-    set_enabled(v->btn_record, m.can_control);
+    set_enabled(v->btn_record, m.can_control && !m.remote);   /* recording is a LAN command */
     if (v->btn_light && m.can_control)
         ui_bambu_action_btn_set_active(v->btn_light, m.chamber_light_on);
 
-    bambu_job_cover_maybe_fetch(s_job.job_cover, m.job_active && !ui_bambu_media_cloud_serial(),
+    bambu_job_cover_maybe_fetch(s_job.job_cover, m.job_active && !m.remote && !ui_bambu_media_cloud_serial(),
                                 m.file_name, m.gcode_file, m.plate_idx);
 }
 
@@ -113,14 +145,18 @@ void job_ui_refresh(void)
     if (!s_job.view.root || !lv_obj_is_valid(s_job.view.root)) {
         return;
     }
-    job_refresh();
+    if (!bambu_scroll_is_active()) job_refresh();
 }
 
 static void on_pause(lv_event_t *e)
-{ (void)e;JobModel_t m;JobModel_GetSnapshot(&m, ui_bambu_media_cloud_serial());ui_bambu_command_result(m.can_resume?bambu_service_resume():m.can_pause?bambu_service_pause():ESP_ERR_INVALID_STATE,m.can_resume?"继续打印":"暂停打印");job_refresh(); }
+{ (void)e;JobModel_t m;JobModel_GetSnapshot(&m, ui_bambu_media_cloud_serial());
+  if(m.remote){if(!(m.can_resume?bambuddy_resume():bambuddy_pause()))ui_toast(tr("Bambuddy 正忙，请稍后再试"),UI_TOAST_INFO);return;}
+  ui_bambu_command_result(m.can_resume?bambu_service_resume():m.can_pause?bambu_service_pause():ESP_ERR_INVALID_STATE,m.can_resume?"继续打印":"暂停打印");job_refresh(); }
 
 static void on_light(lv_event_t *e)
-{ (void)e;JobModel_t m;JobModel_GetSnapshot(&m, ui_bambu_media_cloud_serial());ui_bambu_command_result(m.can_control?bambu_service_set_chamber_light(!m.chamber_light_on):ESP_ERR_INVALID_STATE,"机箱灯"); }
+{ (void)e;JobModel_t m;JobModel_GetSnapshot(&m, ui_bambu_media_cloud_serial());
+  if(m.remote){if(m.can_control)bambuddy_set_light(!m.chamber_light_on);return;}
+  ui_bambu_command_result(m.can_control?bambu_service_set_chamber_light(!m.chamber_light_on):ESP_ERR_INVALID_STATE,"机箱灯"); }
 
 static bool s_snapshot_busy;
 typedef struct {uint8_t *jpeg;size_t bytes;uint32_t seq;} camera_shot_t;
@@ -135,21 +171,52 @@ static void save_shot_task(void *arg)
     snprintf(path,sizeof(path),"/sdcard/Bambu_%lu_%lu_%lu.jpg",(unsigned long)time(NULL),(unsigned long)shot->seq,(unsigned long)xTaskGetTickCount());
     bool ok=false;FILE *f=fopen(path,"wb");
     if(f){size_t n=fwrite(shot->jpeg,1,shot->bytes,f);ok=n==shot->bytes&&!ferror(f);if(fflush(f))ok=false;if(fclose(f))ok=false;if(!ok)remove(path);}
-    free(shot->jpeg);free(shot);ui_post(shot_result_ui,(void*)(uintptr_t)ok);vTaskDelete(NULL);
+    free(shot->jpeg);
+    free(shot);
+    while (!ui_post(shot_result_ui, (void *)(uintptr_t)ok)) {
+        TickType_t delay = pdMS_TO_TICKS(25);
+        vTaskDelay(delay ? delay : 1);
+    }
+    vTaskDelete(NULL);
 }
 static void on_photo(lv_event_t *e)
 {
     (void)e;
-    if(s_snapshot_busy)return;
-    if(!HAL_SD_IsMounted()){ui_toast(tr("请先插入 TF 卡"),UI_TOAST_INFO);return;}
-    camera_shot_t *shot=calloc(1,sizeof(*shot));
-    if(shot)shot->jpeg=malloc(CONFIG_BAMBU_CAMERA_FRAME_MAX);
-    if(!shot || !shot->jpeg){if(shot)free(shot);ui_toast(tr("内存不足，暂时无法保存照片"),UI_TOAST_ERROR);return;}
-    if(!bambu_camera_read_frame(shot->jpeg,CONFIG_BAMBU_CAMERA_FRAME_MAX,&shot->bytes,&shot->seq)){
-        free(shot->jpeg);free(shot);ui_toast(tr("暂未收到相机画面"),UI_TOAST_INFO);return;
+    if (s_snapshot_busy) {
+        ui_toast(tr("正在保存照片…"), UI_TOAST_INFO);
+        return;
     }
-    s_snapshot_busy=true;
-    if(xTaskCreate(save_shot_task,"bambu_shot",3072,shot,2,NULL)!=pdPASS){s_snapshot_busy=false;free(shot->jpeg);free(shot);}
+    if (!HAL_SD_IsMounted()) {
+        ui_toast(tr("请先插入 TF 卡"), UI_TOAST_INFO);
+        return;
+    }
+    camera_shot_t *shot = calloc(1, sizeof(*shot));
+    if (!shot) {
+        ui_toast(tr("内存不足，暂时无法保存照片"), UI_TOAST_ERROR);
+        return;
+    }
+    esp_err_t result = bambu_preview_copy_displayed_jpeg(s_job.view.img_cam, &shot->jpeg,
+                                                          &shot->bytes, &shot->seq);
+    if (result != ESP_OK) {
+        free(shot);
+        if (result == ESP_ERR_NO_MEM)
+            ui_toast(tr("内存不足，暂时无法保存照片"), UI_TOAST_ERROR);
+        else ui_toast(tr("暂未收到相机画面"), UI_TOAST_INFO);
+        return;
+    }
+    s_snapshot_busy = true;
+    if (xTaskCreate(save_shot_task, "bambu_shot", 3072, shot, 2, NULL) != pdPASS) {
+        s_snapshot_busy = false;
+        free(shot->jpeg);
+        free(shot);
+        ui_toast(tr("保存照片失败，请重试"), UI_TOAST_ERROR);
+    }
+}
+
+static void on_connect_camera(lv_event_t *event)
+{
+    (void)event;
+    print_open_lan(ui_bambu_media_cloud_serial());
 }
 static void on_record_choice(lv_event_t *e)
 {
@@ -161,44 +228,77 @@ static void on_record_choice(lv_event_t *e)
 }
 static void record_choices(lv_obj_t *card,void *arg)
 {
-    (void)arg;ui_create_section_title(card,tr("打印机相机录制"));
-    ui_create_label(card,tr("录制文件保存到打印机存储卡"),UI_FONT_CAPTION,UI_COLOR_TEXT_SEC);
+    (void)arg;ui_create_section_title_bind(card,"打印机相机录制");
+    ui_create_label_bind(card,"录制文件保存到打印机存储卡",UI_FONT_CAPTION,UI_COLOR_TEXT_SEC);
     lv_obj_t *row=ui_create_row(card);
-    ui_create_btn(row,tr("开始录制"),0,40,UI_BTN_FILLED,on_record_choice,(void*)1);
-    ui_create_btn(row,tr("停止录制"),0,40,UI_BTN_OUTLINE,on_record_choice,NULL);
+    ui_create_btn_bind(row,"开始录制",0,40,UI_BTN_FILLED,on_record_choice,(void*)1);
+    ui_create_btn_bind(row,"停止录制",0,40,UI_BTN_OUTLINE,on_record_choice,NULL);
 }
 static void on_record(lv_event_t *e)
 {
     (void)e;
     JobModel_t model;
     JobModel_GetSnapshot(&model, ui_bambu_media_cloud_serial());
+    if (model.remote) {
+        ui_toast(tr("远程模式下不能录制，录像请在局域网内操作"), UI_TOAST_INFO);
+        return;
+    }
     if (!model.can_control) return;
     ui_modal_builder_t b={.build=record_choices,.width=ui_screen_is_landscape()?400:380,.close_on_outside=true};ui_modal_open(&b);
 }
-static void on_fullscreen(lv_event_t *e)
+static void job_set_fullscreen(bool full)
 {
-    (void)e;bool full=!s_job.view.fullscreen;
-    pm_set_chrome_visible(!full);JobView_SetFullscreen(&s_job.view,full);
+    if (full) bambu_scroll_pause(s_job.view.root);
+    pm_set_chrome_visible(!full);
+    JobView_SetFullscreen(&s_job.view, full);
+    if (!full && !ui_screen_is_landscape()) bambu_scroll_resume(s_job.view.root);
 }
 
-static void on_cancel(lv_event_t *e)
-{ (void)e;JobModel_t m;JobModel_GetSnapshot(&m, ui_bambu_media_cloud_serial());ui_bambu_command_result(m.can_cancel?bambu_service_stop_print():ESP_ERR_INVALID_STATE,"停止打印");job_refresh(); }
+static void on_fullscreen(lv_event_t *event)
+{
+    (void)event;
+    if (!s_job.view.fullscreen && lv_obj_has_flag(s_job.view.img_cam, LV_OBJ_FLAG_HIDDEN)) {
+        ui_toast(tr("暂未收到相机画面"), UI_TOAST_INFO);
+        return;
+    }
+    job_set_fullscreen(!s_job.view.fullscreen);
+}
+
+static bool job_on_back(void *user_data)
+{
+    (void)user_data;
+    if (!s_job.view.fullscreen) return false;
+    job_set_fullscreen(false);
+    return true;
+}
+
+static void on_cancel(lv_event_t *event)
+{
+    (void)event;
+    JobModel_t model;
+    JobModel_GetSnapshot(&model, ui_bambu_media_cloud_serial());
+    if (model.remote && model.can_cancel) remote_confirm_stop();
+    else if (model.can_cancel) ui_bambu_confirm_stop_print();
+    else ui_bambu_command_result(ESP_ERR_INVALID_STATE, "停止打印");
+}
 
 static void timer_cb(lv_timer_t *t)
 {
-    (void)t;
-    job_refresh();
-    job_update_preview();
+    if (bambu_scroll_is_active()) return;
+    /* Poll promptly for the first JPEG; keep conversion out of drag frames. */
+    lv_timer_set_period(t, job_update_preview());
 }
 
 static lv_obj_t *job_create(lv_obj_t *parent, void *user_data)
 {
     (void)user_data;
     memset(&s_job, 0, sizeof(s_job));
-    JobView_Create(&s_job.view, parent, on_pause, on_cancel, on_light, on_photo, on_fullscreen, on_record);
+    JobView_Create(&s_job.view, parent, on_pause, on_cancel, on_light, on_photo,
+                   on_fullscreen, on_record, on_connect_camera);
     s_job.job_cover = bambu_job_cover_create(s_job.view.img_cover, s_job.view.lbl_cover_ph);
-    s_job.timer = lv_timer_create(timer_cb, 800, NULL);
-    job_update_preview();
+    if (!ui_screen_is_landscape()) bambu_scroll_bind(s_job.view.content, UI_COLOR_BG);
+    s_job.timer = lv_timer_create(timer_cb, 120, NULL);
+    if (s_job.timer) lv_timer_pause(s_job.timer);
     job_refresh();
     return s_job.view.root;
 }
@@ -206,6 +306,7 @@ static lv_obj_t *job_create(lv_obj_t *parent, void *user_data)
 static void job_destroy(void *user_data)
 {
     (void)user_data;
+    bambu_scroll_pause(s_job.view.root);
     if (s_job.timer) {
         lv_timer_delete(s_job.timer);
         s_job.timer = NULL;
@@ -219,9 +320,11 @@ static void job_destroy(void *user_data)
 static void job_on_pause(void *user_data)
 {
     (void)user_data;
+    bambu_scroll_pause(s_job.view.root);
     if (s_job.timer) {
         lv_timer_pause(s_job.timer);
     }
+    bambu_job_cover_cancel(s_job.job_cover);
     if(s_job.view.fullscreen){JobView_SetFullscreen(&s_job.view,false);pm_set_chrome_visible(true);}
     bambu_preview_close(s_job.view.img_cam);
 }
@@ -229,10 +332,11 @@ static void job_on_pause(void *user_data)
 static void job_on_resume(void *user_data)
 {
     (void)user_data;
+    if (!ui_screen_is_landscape()) bambu_scroll_resume(s_job.view.root);
     if (s_job.timer) {
         lv_timer_resume(s_job.timer);
+        lv_timer_set_period(s_job.timer, 120);
     }
-    job_update_preview();
     job_refresh();
 }
 
@@ -240,15 +344,18 @@ static void job_on_language(void *user_data)
 {
     (void)user_data;
     job_refresh();
+    update_label(s_job.view.lbl_cam_status, tr(s_job.camera_message));
+    if (s_job.timer) lv_timer_ready(s_job.timer);
 }
 
 const page_t page_job = {
-    .name = "相机",
+    .name = "相机", .transition = PM_TRANS_NONE,
     .create = job_create,
     .destroy = job_destroy,
     .on_pause = job_on_pause,
     .on_resume = job_on_resume,
     .on_language = job_on_language,
+    .on_back = job_on_back,
     .cache = PM_CACHE_KEEP_ALIVE,
     .user_data = NULL,
 };

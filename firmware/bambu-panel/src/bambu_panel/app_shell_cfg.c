@@ -31,7 +31,9 @@ static lv_obj_t *sb_printer_create(lv_obj_t *parent)
     ksdiy_status_printer_create(row, colors);
     lv_obj_t *name = lv_label_create(row);
     const int screen_w = lv_display_get_horizontal_resolution(NULL);
-    lv_obj_set_style_max_width(name, screen_w - 386, 0);
+    const bool narrow = screen_w < 600;
+    /* Portrait has no room for "在线" as well; the printer icon's link dot carries it there. */
+    lv_obj_set_style_max_width(name, screen_w - (narrow ? 340 : 386), 0);
     lv_obj_set_height(name, lv_font_get_line_height(UI_FONT_BODY));
     lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_font(name, UI_FONT_BODY, 0);
@@ -40,6 +42,7 @@ static lv_obj_t *sb_printer_create(lv_obj_t *parent)
     lv_obj_t *status = lv_label_create(row);
     lv_obj_set_style_text_font(status, UI_FONT_BODY, 0);
     lv_obj_set_style_text_color(status, UI_COLOR_TEXT_SEC, 0);
+    if (narrow) lv_obj_add_flag(status, LV_OBJ_FLAG_HIDDEN);
     return row;
 }
 
@@ -56,7 +59,8 @@ static void sb_printer_update(lv_obj_t *item, const app_bridge_t *b, void *user_
     if (strcmp(lv_label_get_text(status), device.online_line))
         lv_label_set_text(status, device.online_line);
     ksdiy_status_link_set(lv_obj_get_child(item, 0),
-                          device.connected ? KSDIY_LINK_CONNECTED : KSDIY_LINK_OFF);
+                          device.connected ? KSDIY_LINK_CONNECTED :
+                          !strcmp(device.online_line, tr("连接中")) ? KSDIY_LINK_WAITING : KSDIY_LINK_OFF);
     lv_color_t color = device.connected ? UI_COLOR_SUCCESS : UI_COLOR_TEXT_SEC;
     if (!lv_color_eq(lv_obj_get_style_text_color(status, 0), color))
         lv_obj_set_style_text_color(status, color, 0);

@@ -322,6 +322,7 @@ static const sym_op_t g_newline[] = {
 };
 /* 项目符号 */
 static const sym_op_t g_bullet[] = { D(8,8,2.2f) };
+static const sym_op_t g_em_dash[] = { L(2,8,14,8) };
 
 /* ──────────────────── 码位 → 字形 映射 ──────────────────── */
 
@@ -333,6 +334,8 @@ typedef struct {
 } sym_map_t;
 
 static const sym_map_t s_map[] = {
+    { 0x00B7, G(g_bullet)     },
+    { 0x2014, G(g_em_dash)    },
     { 0x2022, G(g_bullet)     },
     { 0xF001, G(g_audio)      },
     { 0xF008, G(g_video)      },
@@ -661,6 +664,14 @@ static bool sym_get_glyph_dsc(const lv_font_t *font, lv_font_glyph_dsc_t *dsc_ou
     dsc_out->box_h  = (uint16_t)box;
     dsc_out->ofs_x  = 0;
     dsc_out->ofs_y  = 0;
+    if (letter == 0x00B7) {
+        const unsigned dot = LV_CLAMP(4, (box + 3) / 4, box);
+        dsc_out->adv_w = (box + 1) / 2;
+        dsc_out->box_w = dot;
+        dsc_out->box_h = dot;
+        dsc_out->ofs_x = (dsc_out->adv_w - dot) / 2;
+        dsc_out->ofs_y = (box - dot) / 2;
+    }
     dsc_out->stride = 0;
     dsc_out->format = LV_FONT_GLYPH_FORMAT_A8;
     dsc_out->is_placeholder = 0;
@@ -668,7 +679,51 @@ static bool sym_get_glyph_dsc(const lv_font_t *font, lv_font_glyph_dsc_t *dsc_ou
     return true;
 }
 
+/* 光栅化结果缓存：4×4 超采样逐像素测图形，一个图标要 4~5M 周期；
+ * 设置页每行都带图标，滚动和翻页时反复重画。按（字号, 图标）缓存 A8 位图，
+ * 满了按轮转替换。最大字形 ~37 px，64 项最坏 ~90 KB。 */
+#define SYM_CACHE_N 64
+typedef struct {
+    const sym_font_dsc_t *fd;
+    int16_t idx, w, h;
+    uint8_t *bits;
+} sym_cache_t;
+static sym_cache_t s_cache[SYM_CACHE_N];
+static unsigned s_cache_next;
+
+static const void *sym_rasterize(lv_font_glyph_dsc_t *g_dsc, lv_draw_buf_t *draw_buf);
+
 static const void *sym_get_glyph_bitmap(lv_font_glyph_dsc_t *g_dsc, lv_draw_buf_t *draw_buf)
+{
+    if (g_dsc->req_raw_bitmap || draw_buf == NULL) {
+        return NULL;
+    }
+    const sym_font_dsc_t *fd = (const sym_font_dsc_t *)g_dsc->resolved_font->dsc;
+    int idx = (int)g_dsc->gid.index - 1;
+    int w = g_dsc->box_w, h = g_dsc->box_h;
+    uint32_t stride = draw_buf->header.stride;
+    for (unsigned i = 0; i < SYM_CACHE_N; ++i) {
+        sym_cache_t *c = &s_cache[i];
+        if (c->bits && c->fd == fd && c->idx == idx && c->w == w && c->h == h) {
+            for (int y = 0; y < h; ++y)
+                memcpy(draw_buf->data + (size_t)y * stride, c->bits + (size_t)y * w, (size_t)w);
+            lv_draw_buf_flush_cache(draw_buf, NULL);
+            return draw_buf;
+        }
+    }
+    const void *drawn = sym_rasterize(g_dsc, draw_buf);
+    if (!drawn || w <= 0 || h <= 0) return drawn;
+    uint8_t *bits = lv_malloc((size_t)w * h);
+    if (!bits) return drawn;
+    for (int y = 0; y < h; ++y)
+        memcpy(bits + (size_t)y * w, draw_buf->data + (size_t)y * stride, (size_t)w);
+    sym_cache_t *slot = &s_cache[s_cache_next++ % SYM_CACHE_N];
+    lv_free(slot->bits);
+    *slot = (sym_cache_t){.fd = fd, .idx = (int16_t)idx, .w = (int16_t)w, .h = (int16_t)h, .bits = bits};
+    return drawn;
+}
+
+static const void *sym_rasterize(lv_font_glyph_dsc_t *g_dsc, lv_draw_buf_t *draw_buf)
 {
     const lv_font_t *font = g_dsc->resolved_font;
     const sym_font_dsc_t *fd = (const sym_font_dsc_t *)font->dsc;

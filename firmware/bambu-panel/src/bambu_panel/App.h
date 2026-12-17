@@ -16,7 +16,12 @@ extern "C" {
 #endif
 
 #define APP_NAME         "KSDIY Bambu Panel"
-#define APP_VERSION_STR  "0.3.0"
+#ifdef KSDIY_APP_SWITCH
+#define APP_VERSION_STR "0.4.21"
+#else
+#define APP_VERSION_STR  "0.4.18"
+#endif
+#define APP_PRODUCT_NAME "酷世DIY多功能终端"
 #define APP_DESC         "Bambu Lab 多机型 LAN MQTT 状态与控制"
 
 /**

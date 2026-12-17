@@ -189,7 +189,7 @@ void HomeFleet_Update(HomeFleet_t *view, const bambu_cloud_fleet_t *snapshot, co
             lv_obj_set_style_bg_color(button, surface, 0);
         }
         lv_obj_t *label = lv_obj_get_child(button, 0);
-        lv_color_t ink = active ? lv_color_hex(0x102018) : UI_COLOR_TEXT;
+        lv_color_t ink = active ? ui_on_fill(surface) : UI_COLOR_TEXT;
         if (!lv_color_eq(lv_obj_get_style_text_color(label, 0), ink)) {
             lv_obj_set_style_text_color(label, ink, 0);
         }

@@ -33,6 +33,10 @@
 #include "port/nvs_port.h"
 #include "HAL.h"
 #include "App.h"
+#include "Boot/app_jpeg_dec.h"
+#ifdef CONFIG_BAMBU_FACTORY_GATE
+#include "apps/factory_test/FactoryGate.h"
+#endif
 
 /* 屏幕方向：480x800 竖屏面板，本应用按横屏 800x480 设计 UI。
  * 旋转由 sunxifb 的 G2D 硬件旋转实现（日志里的
@@ -91,6 +95,11 @@ static void app_ui_boot_task(void *arg)
     /* 2. LVGL 核心 + 显示/触摸端口 */
     lv_init();
     lv_sunxifb_port_disp_init();
+#ifdef CONFIG_BAMBU_FACTORY_GATE
+    const bool factory_needed = factory_gate_required();
+    if (!factory_needed)
+#endif
+        app_jpeg_dec_reserve_camera_workspace();
 #ifdef LV_USE_SUNXI_INDEV
     /* 触摸是可选的：无触摸板时（CONFIG_LVGL9_USE_SUNXI_INDEV=n）
      * 不注册输入设备，UI 用按键自检模式操作。 */
@@ -117,6 +126,14 @@ static void app_ui_boot_task(void *arg)
 
     /* 5. 配置存储（NVS 兼容层）先载入，settings_init 才有数据可读 */
     nvs_port_init();
+
+#ifdef CONFIG_BAMBU_FACTORY_GATE
+    if (factory_needed) {
+        factory_gate_run();
+        vTaskDelete(NULL);
+        return;
+    }
+#endif
 
     /* 6. 应用装配（原工程逻辑，零改动） */
     App_Init();

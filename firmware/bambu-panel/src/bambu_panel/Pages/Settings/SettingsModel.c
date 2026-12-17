@@ -38,19 +38,14 @@ bool SettingsModel_LoadWifiCreds(char *ssid, size_t ssid_size,
     return HAL_WiFi_LoadCreds(ssid, ssid_size, pass, pass_size);
 }
 
-void SettingsModel_SaveWifiCreds(const char *ssid, const char *pass)
-{
-    HAL_WiFi_SaveCreds(ssid, pass);
-}
-
 void SettingsModel_ClearWifiCreds(void)
 {
     HAL_WiFi_ClearCreds();
 }
 
-void SettingsModel_ConnectWifiAsync(const char *ssid, const char *pass)
+esp_err_t SettingsModel_ConnectWifiAsync(const char *ssid, const char *pass)
 {
-    HAL_WiFi_ConnectAsync(ssid, pass);
+    return HAL_WiFi_ConnectAsync(ssid, pass);
 }
 
 void SettingsModel_DisconnectWifi(void)

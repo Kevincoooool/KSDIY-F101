@@ -4,6 +4,7 @@
 
 typedef struct {
     lv_obj_t *root;
+    lv_obj_t *content;
     lv_obj_t *img_cam;
     lv_obj_t *cam_panel, *cam_parent, *exit_fullscreen;
     bool fullscreen;
@@ -27,11 +28,13 @@ typedef struct {
     lv_obj_t *btn_cancel;
     lv_obj_t *btn_light;
     lv_obj_t *btn_record;
+    lv_obj_t *btn_connect;
 } JobView_t;
 
 void JobView_Create(JobView_t *v, lv_obj_t *parent,
                     lv_event_cb_t on_pause,
                     lv_event_cb_t on_cancel,
                     lv_event_cb_t on_light,
-                    lv_event_cb_t on_photo, lv_event_cb_t on_fullscreen, lv_event_cb_t on_record);
+                    lv_event_cb_t on_photo, lv_event_cb_t on_fullscreen, lv_event_cb_t on_record,
+                    lv_event_cb_t on_connect);
 void JobView_SetFullscreen(JobView_t *v, bool fullscreen);

@@ -126,11 +126,11 @@ static void upsert_device(bambu_discovered_t *list, size_t *count, size_t max, c
     if (name[0]) {
         strncpy(d->name, name, sizeof(d->name) - 1);
     }
-    if (dev_model[0]) {
-        strncpy(d->dev_model, dev_model, sizeof(d->dev_model) - 1);
-        d->model = bambu_model_from_devmodel(dev_model);
-    } else if (d->model == BAMBU_MODEL_UNKNOWN) {
-        d->model = BAMBU_MODEL_OTHER;
+    bambu_model_t model = bambu_model_from_devmodel(dev_model);
+    /* A later partial announcement must not erase an explicit DevModel. */
+    if (model != BAMBU_MODEL_OTHER || d->model == BAMBU_MODEL_UNKNOWN || d->model == BAMBU_MODEL_OTHER) {
+        if (dev_model[0]) strncpy(d->dev_model, dev_model, sizeof(d->dev_model) - 1);
+        d->model = model == BAMBU_MODEL_OTHER ? bambu_model_from_serial(serial) : model;
     }
 }
 

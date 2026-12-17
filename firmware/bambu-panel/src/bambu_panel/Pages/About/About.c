@@ -13,26 +13,35 @@
 
 #include <stdio.h>
 
-#include "App.h"   /* APP_NAME / APP_VERSION_STR / APP_DESC（应用自述） */
+#include "App.h"   /* 整机名称、应用说明与版本 */
 #include "i18n.h"
+#include "page_manager.h"
+#include "ui_modal.h"
 #include "ui_screen.h"
 
-#ifndef APP_DESC
-#define APP_DESC "KSDIY 通用应用模板\n页面框架 / 多语言 / 语音 / WiFi 管理"
-#endif
-
-static void about_release_notes_cb(lv_timer_t *t)
+static void close_release_notes(lv_event_t *event)
 {
-    lv_timer_delete(t);
-    ui_toast(APP_NAME " v" APP_VERSION_STR, UI_TOAST_INFO);
+    ui_modal_close(lv_event_get_user_data(event));
 }
 
-static void on_release_notes(lv_event_t *e)
+static void build_release_notes(lv_obj_t *card, void *arg)
 {
-    (void)e;
-    /* Toast 不能在事件回调内直接弹？可以——这里延迟一拍仅为演示定时器用法 */
-    lv_timer_t *t = lv_timer_create(about_release_notes_cb, 1, NULL);
-    lv_timer_set_repeat_count(t, 1);
+    (void)arg;
+    ui_create_section_title(card, APP_NAME " v" APP_VERSION_STR);
+    lv_obj_t *notes = ui_create_label_bind(card,
+        "文件预览可全屏查看。\n屏幕支持自动息屏和触摸唤醒。\n开机动画按屏幕方向以原生分辨率播放。",
+        UI_FONT_BODY, UI_COLOR_TEXT_SEC);
+    lv_obj_set_width(notes, LV_PCT(100));
+    lv_label_set_long_mode(notes, LV_LABEL_LONG_WRAP);
+    ui_create_btn_bind(card, "确定", LV_PCT(100), UI_BTN_H_SM, UI_BTN_FILLED,
+                       close_release_notes, card);
+}
+
+static void on_release_notes(lv_event_t *event)
+{
+    (void)event;
+    const ui_modal_builder_t notes = {.build = build_release_notes, .width = 400};
+    ui_modal_open(&notes);
 }
 
 static lv_obj_t *about_page_create(lv_obj_t *parent, void *user_data)
@@ -42,7 +51,7 @@ static lv_obj_t *about_page_create(lv_obj_t *parent, void *user_data)
     lv_obj_t *root = ui_create_page_root(parent);
     const bool land = ui_screen_is_landscape();
     lv_obj_t *content = ui_create_content(root);
-    ui_create_tab_root_header_bind(content, "关于", tr("关于本机与应用"));
+    ui_create_page_header_bind(content, "关于", "关于本机与应用", pm_back_cb);
 
     lv_obj_t *col_l = content;
     lv_obj_t *col_r = content;
@@ -58,7 +67,8 @@ static lv_obj_t *about_page_create(lv_obj_t *parent, void *user_data)
         col_r = lv_obj_create(cols);
         for (lv_obj_t *c = col_l; c; c = (c == col_l) ? col_r : NULL) {
             lv_obj_remove_style_all(c);
-            lv_obj_set_width(c, LV_PCT(50));
+            lv_obj_set_width(c, 0);
+            lv_obj_set_flex_grow(c, 1);
             lv_obj_set_height(c, LV_SIZE_CONTENT);
             lv_obj_set_flex_flow(c, LV_FLEX_FLOW_COLUMN);
             lv_obj_set_style_pad_row(c, UI_PAD_SM, 0);
@@ -66,16 +76,17 @@ static lv_obj_t *about_page_create(lv_obj_t *parent, void *user_data)
         }
     }
 
-    /* ── 应用卡：身份来自各应用 App.h（APP_NAME/APP_DESC），非模板硬编码 ── */
+    /* ── 整机与应用信息 ── */
     lv_obj_t *card = ui_create_card(land ? col_l : content);
-    ui_create_section_title(card, APP_NAME);
+    lv_obj_t *product_name = ui_create_section_title_bind(card, APP_PRODUCT_NAME);
+    lv_obj_set_width(product_name, LV_PCT(100));
 
     lv_obj_t *logo_row = ui_create_row(card);
     lv_obj_t *logo = ui_create_label(logo_row, "K", land ? UI_FONT_BODY : UI_FONT_TITLE,
                                      UI_COLOR_ACCENT);
     lv_obj_set_style_text_color(logo, UI_COLOR_ACCENT, 0);
-    lv_obj_t *name = ui_create_label(logo_row,
-                                     land ? tr("拓竹 LAN 面板") : tr(APP_DESC), NULL,
+    lv_obj_t *name = ui_create_label_bind(logo_row,
+                                          land ? "拓竹 LAN 面板" : APP_DESC, NULL,
                                      UI_COLOR_TEXT_SEC);
     lv_obj_set_flex_grow(name, 1);
     if (land) {
@@ -86,7 +97,7 @@ static lv_obj_t *about_page_create(lv_obj_t *parent, void *user_data)
     snprintf(ver_row, sizeof(ver_row), "%s v%s", APP_NAME, APP_VERSION_STR);
     ui_create_label(card, ver_row, UI_FONT_CAPTION, UI_COLOR_TEXT_SEC);
 
-    ui_create_btn_bind(card, LV_SYMBOL_LIST " 版本信息", 0, UI_BTN_H_SM,
+    ui_create_btn_bind(card, LV_SYMBOL_LIST " 版本信息", LV_PCT(100), UI_BTN_H_SM,
                        UI_BTN_OUTLINE, on_release_notes, NULL);
 
     /* ── 硬件卡 ── */
@@ -114,7 +125,7 @@ static lv_obj_t *about_page_create(lv_obj_t *parent, void *user_data)
     if (!land) {
         lv_obj_t *audio_row = ui_create_row(hw_card);
         ui_create_label_bind(audio_row, "音频", NULL, UI_COLOR_TEXT_SEC);
-        lv_obj_t *audio = ui_create_label(audio_row, "ES8311 / 扬声器", UI_FONT_CAPTION,
+        lv_obj_t *audio = ui_create_label_bind(audio_row, "ES8311 / 扬声器", UI_FONT_CAPTION,
                                           UI_COLOR_TEXT);
         lv_obj_set_flex_grow(audio, 1);
 
@@ -127,10 +138,10 @@ static lv_obj_t *about_page_create(lv_obj_t *parent, void *user_data)
     /* ── 开源卡 ── */
     lv_obj_t *link_card = ui_create_card(content);
     ui_create_section_title_bind(link_card, "开源");
-    ui_create_label(link_card,
-                    land ? tr("酷世DIY · github.com/kevincoooool/ESP32P4_KSDIY")
-                         : tr("淘宝店铺「酷世DIY」\ngithub.com/kevincoooool/ESP32P4_KSDIY\n"
-                              "Apache-2.0 License"),
+    ui_create_label_bind(link_card,
+                        land ? "酷世DIY · github.com/kevincoooool/ESP32P4_KSDIY"
+                             : "淘宝店铺「酷世DIY」\ngithub.com/kevincoooool/ESP32P4_KSDIY\n"
+                               "Apache-2.0 License",
                     NULL, UI_COLOR_TEXT_SEC);
 
     return root;

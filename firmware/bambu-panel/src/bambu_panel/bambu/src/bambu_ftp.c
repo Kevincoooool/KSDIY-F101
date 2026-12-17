@@ -44,18 +44,30 @@ static esp_tls_cfg_t tls_cfg(void)
 }
 
 /** 控制通道 FTPS（990）；MQTT 已连时打印机 TLS 握手偶发 >20s，带重试 */
-static esp_err_t ftp_ctrl_connect(const bambu_lan_config_t *cfg, esp_tls_t **out)
+static bool ftp_cancelled(const bambu_ftp_cancel_t *cancel)
+{
+    return cancel && cancel->is_cancelled && cancel->is_cancelled(cancel->context);
+}
+
+static esp_err_t ftp_ctrl_connect(const bambu_lan_config_t *cfg, esp_tls_t **out,
+                                  const bambu_ftp_cancel_t *cancel)
 {
     if (!cfg || !out) {
         return ESP_ERR_INVALID_ARG;
     }
     *out = NULL;
     esp_tls_cfg_t tcfg = tls_cfg();
+    if (cancel) {
+        tcfg.cancelled = cancel->is_cancelled;
+        tcfg.cancel_arg = cancel->context;
+    }
+    esp_err_t failure = ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST;
+    tcfg.timeout_ms = 12000;
     if (cfg->verify_printer) {
         tcfg.printer_serial = cfg->serial;
-        tcfg.timeout_ms = 5000;
+
     }
-    for (int attempt = 0; attempt < 3; attempt++) {
+    for (int attempt = 0; attempt < 3 && !ftp_cancelled(cancel); attempt++) {
         esp_tls_t *ctrl = esp_tls_init();
         if (!ctrl) {
             return ESP_ERR_NO_MEM;
@@ -69,13 +81,32 @@ static esp_err_t ftp_ctrl_connect(const bambu_lan_config_t *cfg, esp_tls_t **out
             }
             return ESP_OK;
         }
+        failure = ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST;
+        const unsigned char *prefix=ctrl->first_record;
+        if (ctrl->record_used>=4 && !memcmp(prefix,"421",3) &&
+            (prefix[3]==' ' || prefix[3]=='-')) failure=BAMBU_FTP_ERR_BUSY;
+        else if (ctrl->record_used>=7 && prefix[0]==21 && prefix[1]==3 && prefix[5]==2)
+            failure=BAMBU_FTP_ERR_ALERT_BASE+prefix[6];
+        else if (ctrl->clock_invalid) failure = BAMBU_FTP_ERR_CLOCK;
+        else if (ctrl->last_error == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) failure = BAMBU_FTP_ERR_CERT;
+        else if (ctrl->tcp_connected && ctrl->last_error<0 && ctrl->last_error>=-65535)
+            failure=BAMBU_FTP_ERR_TLS_BASE-ctrl->last_error;
+        else if (ctrl->tcp_connected) failure = BAMBU_FTP_ERR_TLS;
         esp_tls_conn_destroy(ctrl);
+        if (failure == BAMBU_FTP_ERR_CLOCK || failure == BAMBU_FTP_ERR_CERT ||
+            failure == BAMBU_FTP_ERR_BUSY || failure >= BAMBU_FTP_ERR_ALERT_BASE) break;
         if (attempt < 2) {
-            vTaskDelay(pdMS_TO_TICKS(2000));
+            if (tcfg.cancelled) {
+                for (unsigned elapsed = 0; elapsed < 2000 && !ftp_cancelled(cancel); elapsed += 100)
+                    vTaskDelay(pdMS_TO_TICKS(100));
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(2000));
+            }
         }
     }
+    if (ftp_cancelled(cancel)) return ESP_ERR_INVALID_STATE;
     ESP_LOGE(TAG, "FTPS connect %s:%d failed", cfg->printer_ip, CONFIG_BAMBU_FTP_PORT);
-    return ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST;
+    return failure;
 }
 
 static esp_err_t tls_write_line(esp_tls_t *tls, const char *line)
@@ -227,14 +258,16 @@ static esp_err_t ftp_session_setup(esp_tls_t *tls, const char *access_code)
     if (ftp_read_reply(tls, NULL, 0, &code) != ESP_OK || code != 220) {
         return ESP_FAIL;
     }
-    if (ftp_cmd(tls, "USER bblp", 200, 331, NULL, 0) != ESP_OK) {
-        return ESP_FAIL;
+    if (tls_write_line(tls, "USER bblp") != ESP_OK ||
+        ftp_read_reply(tls, NULL, 0, &code) != ESP_OK) return ESP_FAIL;
+    if (code == 331) {
+        char pass[128];
+        snprintf(pass, sizeof(pass), "PASS %s", access_code);
+        if (tls_write_line(tls, pass) != ESP_OK ||
+            ftp_read_reply(tls, NULL, 0, &code) != ESP_OK) return ESP_FAIL;
     }
-    char pass[128];
-    snprintf(pass, sizeof(pass), "PASS %s", access_code);
-    if (ftp_cmd(tls, pass, 200, 230, NULL, 0) != ESP_OK) {
-        return ESP_ERR_INVALID_RESPONSE;
-    }
+    if (code == 530) return ESP_ERR_INVALID_RESPONSE;
+    if (code != 230) return ESP_FAIL;
     if (ftp_cmd(tls, "PBSZ 0", 200, 200, NULL, 0) != ESP_OK) {
         return ESP_FAIL;
     }
@@ -388,7 +421,21 @@ static esp_err_t ftp_transfer_collect(esp_tls_t *tls, const char *cmd_name,
     esp_err_t err = ftp_open_data(tls, &data);
     if (err != ESP_OK) return err;
 
-    if (tls_write_line(tls, cmd_name) != ESP_OK) {
+    int preliminary = 0;
+    if (tls_write_line(tls, cmd_name) != ESP_OK ||
+        ftp_read_reply(tls, NULL, 0, &preliminary) != ESP_OK) {
+        esp_tls_conn_destroy(data);
+        return BAMBU_FTP_ERR_DATA;
+    }
+    if (preliminary != 125 && preliminary != 150) {
+        esp_tls_conn_destroy(data);
+        return (preliminary == 500 || preliminary == 502) ? ESP_ERR_NOT_SUPPORTED : BAMBU_FTP_ERR_DATA;
+    }
+    if (f101_tls_handshake(data) != 1) {
+        esp_tls_conn_destroy(data);
+        return BAMBU_FTP_ERR_DATA;
+    }
+    if (f101_tls_cancelled(tls)) {
         esp_tls_conn_destroy(data);
         return ESP_FAIL;
     }
@@ -413,26 +460,10 @@ static esp_err_t ftp_transfer_collect(esp_tls_t *tls, const char *cmd_name,
     blob[total] = 0;
     esp_tls_conn_destroy(data);
 
-    /* 拓竹常见：150 开数据连接 → 226 结束；须读尽 2xx，否则 QUIT 会误读到 226 */
     int code = 0;
-    esp_err_t xfer_ok = ESP_FAIL;
-    for (int i = 0; i < 12; i++) {
-        if (ftp_read_reply(tls, NULL, 0, &code) != ESP_OK) {
-            break;
-        }
-        if (code == 226 || code == 250) {
-            xfer_ok = ESP_OK;
-            break;
-        }
-        if (code >= 200 && code < 300 && code != 150 && code != 125) {
-            xfer_ok = ESP_OK;
-            break;
-        }
-    }
-    if (xfer_ok != ESP_OK) {
-        ESP_LOGW(TAG, "%s xfer reply %d", cmd_name, code);
+    if (ftp_read_reply(tls, NULL, 0, &code) != ESP_OK || (code != 226 && code != 250)) {
         free(blob);
-        return ESP_FAIL;
+        return BAMBU_FTP_ERR_DATA;
     }
 
     size_t count = inout_count && *inout_count ? *inout_count : 0;
@@ -455,7 +486,7 @@ static esp_err_t ftp_nlst_collect(esp_tls_t *tls, const bambu_lan_config_t *cfg,
     size_t count = out_count && *out_count ? *out_count : 0;
     /* LIST 带 size；个别固件只认 NLST → 同参降级重试 */
     esp_err_t err = ftp_transfer_collect(tls, "LIST", dir_prefix, false, out, out_max, &count);
-    if (err != ESP_OK) {
+    if (err == ESP_ERR_NOT_SUPPORTED) {
         count = out_count && *out_count ? *out_count : 0;
         err = ftp_transfer_collect(tls, "NLST", dir_prefix, false, out, out_max, &count);
     }
@@ -472,13 +503,14 @@ static esp_err_t ftp_list_one_dir(esp_tls_t *tls, const bambu_lan_config_t *cfg,
 {
     if (ftp_cwd_path(tls, cwd_path) != ESP_OK) {
         ESP_LOGD(TAG, "skip dir %s (CWD fail)", cwd_path ? cwd_path : "/");
-        return ESP_OK;
+        return BAMBU_FTP_ERR_DIR;
     }
     return ftp_nlst_collect(tls, cfg, dir_prefix, out, out_max, inout_count);
 }
 
-esp_err_t bambu_ftp_list_files(const bambu_lan_config_t *cfg, bambu_ftp_scope_t scope,
-                               bambu_ftp_entry_t *out, size_t out_max, size_t *out_count)
+esp_err_t bambu_ftp_list_files_cancellable(const bambu_lan_config_t *cfg, bambu_ftp_scope_t scope,
+                                           bambu_ftp_entry_t *out, size_t out_max, size_t *out_count,
+                                           const bambu_ftp_cancel_t *cancel)
 {
     if (out_count) {
         *out_count = 0;
@@ -488,7 +520,7 @@ esp_err_t bambu_ftp_list_files(const bambu_lan_config_t *cfg, bambu_ftp_scope_t 
     }
 
     esp_tls_t *ctrl = NULL;
-    esp_err_t err = ftp_ctrl_connect(cfg, &ctrl);
+    esp_err_t err = ftp_ctrl_connect(cfg, &ctrl, cancel);
     if (err != ESP_OK) {
         return err;
     }
@@ -500,7 +532,7 @@ esp_err_t bambu_ftp_list_files(const bambu_lan_config_t *cfg, bambu_ftp_scope_t 
     }
     size_t total = 0;
     if (scope == BAMBU_FTP_SCOPE_CACHE) {
-        (void)ftp_list_one_dir(ctrl, cfg, "cache", "cache", out, out_max, &total);
+        err = ftp_list_one_dir(ctrl, cfg, "cache", "cache", out, out_max, &total);
     } else {
         (void)ftp_list_one_dir(ctrl, cfg, "cache", "cache", out, out_max, &total);
         /* P1/A1 系型号目录为 models（X1C 无此目录，550 自动跳过） */
@@ -508,10 +540,14 @@ esp_err_t bambu_ftp_list_files(const bambu_lan_config_t *cfg, bambu_ftp_scope_t 
         (void)ftp_list_one_dir(ctrl, cfg, "model", "model", out, out_max, &total);
         (void)ftp_list_one_dir(ctrl, cfg, "/", NULL, out, out_max, &total);
     }
+    if (f101_tls_cancelled(ctrl)) {
+        esp_tls_conn_destroy(ctrl);
+        return ESP_ERR_INVALID_STATE;
+    }
     if (out_count) {
         *out_count = total;
     }
-    err = (total > 0) ? ESP_OK : ESP_FAIL;
+    if (scope != BAMBU_FTP_SCOPE_CACHE) err = total ? ESP_OK : ESP_FAIL;
     ESP_LOGI(TAG, "FTPS list total %u files", (unsigned)total);
     if (tls_write_line(ctrl, "QUIT") == ESP_OK) {
         (void)ftp_read_reply(ctrl, NULL, 0, NULL);
@@ -520,23 +556,36 @@ esp_err_t bambu_ftp_list_files(const bambu_lan_config_t *cfg, bambu_ftp_scope_t 
     return err;
 }
 
-esp_err_t bambu_ftp_list_directory(const bambu_lan_config_t *cfg, const char *path,
-                                  bambu_ftp_entry_t *out, size_t out_max, size_t *out_count)
+esp_err_t bambu_ftp_list_files(const bambu_lan_config_t *cfg, bambu_ftp_scope_t scope,
+                               bambu_ftp_entry_t *out, size_t out_max, size_t *out_count)
+{
+    return bambu_ftp_list_files_cancellable(cfg, scope, out, out_max, out_count, NULL);
+}
+
+esp_err_t bambu_ftp_list_directory_cancellable(const bambu_lan_config_t *cfg, const char *path,
+                                               bambu_ftp_entry_t *out, size_t out_max, size_t *out_count,
+                                               const bambu_ftp_cancel_t *cancel)
 {
     if (out_count) *out_count = 0;
     if (!cfg || !cfg->printer_ip[0] || !cfg->access_code[0] || !relative_directory(path) ||
         !out || !out_max || !out_count) return ESP_ERR_INVALID_ARG;
 
     esp_tls_t *ctrl = NULL;
-    esp_err_t err = ftp_ctrl_connect(cfg, &ctrl);
+    esp_err_t err = ftp_ctrl_connect(cfg, &ctrl, cancel);
     if (err != ESP_OK) return err;
     err = ftp_session_setup(ctrl, cfg->access_code);
-    if (err == ESP_OK) err = ftp_cwd_path(ctrl, path);
+    if (err == ESP_OK && ftp_cwd_path(ctrl, path) != ESP_OK) err = BAMBU_FTP_ERR_DIR;
     if (err == ESP_OK) err = ftp_transfer_collect(ctrl, "LIST", path, true, out, out_max, out_count);
     if (err == ESP_OK && tls_write_line(ctrl, "QUIT") == ESP_OK)
         (void)ftp_read_reply(ctrl, NULL, 0, NULL);
     esp_tls_conn_destroy(ctrl);
     return err;
+}
+
+esp_err_t bambu_ftp_list_directory(const bambu_lan_config_t *cfg, const char *path,
+                                  bambu_ftp_entry_t *out, size_t out_max, size_t *out_count)
+{
+    return bambu_ftp_list_directory_cancellable(cfg, path, out, out_max, out_count, NULL);
 }
 
 esp_err_t bambu_ftp_delete_file(const bambu_lan_config_t *cfg, const char *path)
@@ -567,7 +616,7 @@ esp_err_t bambu_ftp_delete_file(const bambu_lan_config_t *cfg, const char *path)
     }
 
     esp_tls_t *ctrl = NULL;
-    esp_err_t err = ftp_ctrl_connect(cfg, &ctrl);
+    esp_err_t err = ftp_ctrl_connect(cfg, &ctrl, NULL);
     if (err != ESP_OK) {
         return err;
     }
@@ -851,19 +900,20 @@ static esp_err_t ftp_open_data(esp_tls_t *ctrl, esp_tls_t **data_out)
         return ESP_FAIL;
     }
     esp_tls_cfg_t dcfg = tls_cfg();
+    dcfg.cancelled = ctrl->cancelled;
+    dcfg.cancel_arg = ctrl->cancel_arg;
     esp_tls_t *data = esp_tls_init();
     if (!data) {
         return ESP_ERR_NO_MEM;
     }
-    const char *host = data_host;
-    if (ctrl->lan_serial[0]) {
-        host = ctrl->lan_host;
-        dcfg.printer_serial = ctrl->lan_serial;
-        dcfg.timeout_ms = 5000;
-    }
+    /* PASV can advertise an unreachable interface. Bind to the control peer. */
+    const char *host = ctrl->lan_host;
+    dcfg.ftp_control = &ctrl->ssl;
+    dcfg.timeout_ms = ctrl->timeout_ms;
+    if (ctrl->lan_serial[0]) dcfg.printer_serial = ctrl->lan_serial;
     if (esp_tls_conn_new_sync(host, strlen(host), data_port, &dcfg, data) != 1) {
         esp_tls_conn_destroy(data);
-        return ESP_ERR_ESP_TLS_FAILED_CONNECT_TO_HOST;
+        return BAMBU_FTP_ERR_DATA;
     }
     *data_out = data;
     return ESP_OK;
@@ -904,7 +954,7 @@ static esp_err_t ftp_retr_open(esp_tls_t *ctrl, const char *base, uint32_t offse
         ESP_LOGW(TAG, "RETR %s @%lu -> %d", base, (unsigned long)offset, rcode);
         goto out;
     }
-    err = ESP_OK;
+    err = f101_tls_handshake(data) == 1 ? ESP_OK : BAMBU_FTP_ERR_DATA;
 out:
     if (err != ESP_OK) {
         esp_tls_conn_destroy(data);
@@ -1074,8 +1124,9 @@ static esp_err_t fetch_cover_via_central_dir(esp_tls_t *ctrl, const char *base,
 }
 
 
-esp_err_t bambu_ftp_fetch_cover(const bambu_lan_config_t *cfg, const char *rel_path,
-                                int plate_idx, uint8_t *out, size_t out_cap, size_t *out_len)
+esp_err_t bambu_ftp_fetch_cover_cancellable(const bambu_lan_config_t *cfg, const char *rel_path,
+                                            int plate_idx, uint8_t *out, size_t out_cap, size_t *out_len,
+                                            const bambu_ftp_cancel_t *cancel)
 {
     if (out_len) {
         *out_len = 0;
@@ -1106,7 +1157,7 @@ esp_err_t bambu_ftp_fetch_cover(const bambu_lan_config_t *cfg, const char *rel_p
     }
 
     esp_tls_t *ctrl = NULL;
-    esp_err_t err = ftp_ctrl_connect(cfg, &ctrl);
+    esp_err_t err = ftp_ctrl_connect(cfg, &ctrl, cancel);
     if (err != ESP_OK) {
         return err;
     }
@@ -1123,7 +1174,7 @@ esp_err_t bambu_ftp_fetch_cover(const bambu_lan_config_t *cfg, const char *rel_p
     /* 首选 central directory 直取（拓竹流式 zip 的唯一可行路径）；
      * SIZE/REST/结构不支持（ESP_FAIL）才回退旧的逐条目扫描（适用常规 zip） */
     esp_err_t result = fetch_cover_via_central_dir(ctrl, base, plate_idx, out, out_cap, out_len);
-    if (result == ESP_FAIL) {
+    if (result == ESP_FAIL && !f101_tls_cancelled(ctrl)) {
         result = ESP_ERR_NOT_FOUND;
         esp_tls_t *data = NULL;
         if (ftp_retr_open(ctrl, base, 0, &data) == ESP_OK) {
@@ -1283,6 +1334,12 @@ esp_err_t bambu_ftp_fetch_cover(const bambu_lan_config_t *cfg, const char *rel_p
     return result;
 }
 
+esp_err_t bambu_ftp_fetch_cover(const bambu_lan_config_t *cfg, const char *rel_path,
+                                int plate_idx, uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    return bambu_ftp_fetch_cover_cancellable(cfg, rel_path, plate_idx, out, out_cap, out_len, NULL);
+}
+
 static bool upload_path_valid(const char *path)
 {
     if(!path || !*path || *path=='/' || strlen(path)>=BAMBU_FTP_NAME_MAX)return false;
@@ -1306,7 +1363,7 @@ esp_err_t bambu_ftp_upload_file(const bambu_lan_config_t *cfg,const char *local_
     FILE *file=fopen(local_path,"rb");if(!file)return ESP_ERR_NOT_FOUND;
     if(fseek(file,0,SEEK_END) || ftell(file)<=0 || ftell(file)>0x7fffffffL){fclose(file);return ESP_ERR_INVALID_ARG;}
     uint32_t total=(uint32_t)ftell(file);rewind(file);
-    esp_tls_t *ctrl=NULL,*data=NULL;esp_err_t err=ftp_ctrl_connect(cfg,&ctrl);
+    esp_tls_t *ctrl=NULL,*data=NULL;esp_err_t err=ftp_ctrl_connect(cfg,&ctrl,NULL);
     if(err!=ESP_OK){fclose(file);return err;}
     char command[384],temp[256],reply[512];int code=0;bool created=false;
     if(ftp_session_setup(ctrl,cfg->access_code)!=ESP_OK){err=ESP_ERR_INVALID_RESPONSE;goto done;}
@@ -1319,7 +1376,9 @@ esp_err_t bambu_ftp_upload_file(const bambu_lan_config_t *cfg,const char *local_
     err=ftp_open_data(ctrl,&data);if(err!=ESP_OK)goto done;
     snprintf(command,sizeof(command),"STOR %s",temp);
     if(tls_write_line(ctrl,command)!=ESP_OK || ftp_read_reply(ctrl,NULL,0,&code)!=ESP_OK || code/100!=1){err=ESP_FAIL;goto done;}
-    created=true;uint8_t buffer[2048];uint32_t sent=0;
+    created=true;
+    if(f101_tls_handshake(data)!=1){err=BAMBU_FTP_ERR_DATA;goto done;}
+    uint8_t buffer[2048];uint32_t sent=0;
     while(sent<total){
         size_t want=total-sent;if(want>sizeof(buffer))want=sizeof(buffer);
         size_t count=fread(buffer,1,want,file);

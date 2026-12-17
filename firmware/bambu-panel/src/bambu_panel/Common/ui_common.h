@@ -43,6 +43,7 @@ typedef struct {
     lv_color_t text;       /* 主文字 */
     lv_color_t text_sec;   /* 次级文字 */
     lv_color_t border;     /* 描边 */
+    lv_color_t control;   /* Control outline / switch off track. */
     lv_color_t track;      /* 进度条底轨 */
 } ui_palette_t;
 
@@ -64,15 +65,16 @@ const ui_palette_t *ui_palette(void);
 #define UI_COLOR_TEXT      (ui_palette()->text)
 #define UI_COLOR_TEXT_SEC  (ui_palette()->text_sec)
 #define UI_COLOR_BORDER    (ui_palette()->border)
+#define UI_COLOR_CONTROL   (ui_palette()->control)
 #define UI_COLOR_TRACK     (ui_palette()->track)
 
 /* ──────────────────── 布局常量（逻辑分辨率见 ui_screen.h） ──────────────────── */
 #define UI_PAD                 16          /* 页面左右留白 */
 #define UI_PAD_SM              8           /* 卡片内留白 */
-#define UI_CARD_RADIUS         12
+#define UI_CARD_RADIUS         14
 #define UI_BTN_RADIUS          10
 #define UI_BTN_H               46          /* 主按钮高度（手指友好） */
-#define UI_BTN_H_SM            36          /* 次级按钮高度 */
+#define UI_BTN_H_SM            40          /* 次级按钮高度 */
 #define UI_STATUS_BAR_H        48
 #define UI_TAB_BAR_H           66
 #define UI_HEADER_H            56          /* 二级页大标题头 */
@@ -111,12 +113,24 @@ void ui_theme_set_mode(ui_theme_mode_t mode);
 ui_theme_mode_t ui_theme_get_mode(void);
 /** 同步 LVGL default theme（暗/亮 + UI_FONT_BODY）；shell 重建末尾调用 */
 void ui_theme_apply_lvgl(void);
-/**
- * 品牌色覆盖：把 primary/accent 换成行业主题色（RAM 调色板副本，暗/亮两套同步）。
- * 须在任何界面创建之前调用（App 启动最早期）；仅影响 primary/accent 两个槽位，
- * success/danger 等语义色不动。
- */
-void ui_theme_set_brand(lv_color_t primary, lv_color_t accent);
+/* Keep the same foreground across normal and pressed filled surfaces. */
+static inline lv_color_t ui_on_fill(lv_color_t bg)
+{
+    return lv_color_luminance(bg) >= 145 ? lv_color_hex(0x17202A) : lv_color_white();
+}
+
+static inline lv_color_t ui_pressed_fill(lv_color_t bg)
+{
+    return lv_color_mix(lv_color_black(), bg, 22);
+}
+
+static inline void ui_style_light_disabled(lv_obj_t *button, bool solid)
+{
+    lv_obj_set_style_recolor_opa(button, LV_OPA_TRANSP, LV_STATE_DISABLED);
+    lv_obj_set_style_bg_opa(button, LV_OPA_COVER, LV_STATE_DISABLED);
+    lv_obj_set_style_bg_color(button, solid ? lv_color_hex(0x52656E) : UI_COLOR_CARD_HI,
+                              LV_STATE_DISABLED);
+}
 
 /* ──────────────────── 基础控件 ──────────────────── */
 
@@ -191,19 +205,23 @@ static inline void ui_style_textarea_field(lv_obj_t *ta)
     if (!ta) {
         return;
     }
-    const lv_color_t ink = lv_color_hex(0x17202A);
-    const lv_color_t hint = lv_color_hex(0x526270);
-    const lv_color_t paper = lv_color_hex(0xFFFFFF);
+    const bool light = ui_theme_get_mode() == UI_THEME_LIGHT;
+    /* Dark theme fields sit on the raised surface; a white slab glared on the dark pages. */
+    const lv_color_t ink = light ? lv_color_hex(0x17202A) : UI_COLOR_TEXT;
+    const lv_color_t hint = light ? lv_color_hex(0x526270) : UI_COLOR_TEXT_SEC;
+    const lv_color_t paper = light ? UI_COLOR_BG : UI_COLOR_CARD_HI;
     lv_obj_set_style_text_font(ta, UI_FONT_BODY, 0);
     lv_obj_set_style_bg_color(ta, paper, 0);
     lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(ta, UI_COLOR_BORDER, 0);
+    lv_obj_set_style_border_color(ta, light ? UI_COLOR_CONTROL : UI_COLOR_BORDER, 0);
+    lv_obj_set_style_border_color(ta, UI_COLOR_PRIMARY, LV_STATE_FOCUSED);
+    lv_obj_set_style_border_color(ta, UI_COLOR_PRIMARY, LV_STATE_FOCUS_KEY);
     lv_obj_set_style_border_width(ta, 1, 0);
     lv_obj_set_style_radius(ta, 10, 0);
     lv_obj_set_style_text_color(ta, ink, 0);
     lv_obj_set_style_text_color(ta, hint, LV_PART_TEXTAREA_PLACEHOLDER);
     lv_obj_set_style_text_color(ta, ink, LV_PART_CURSOR);
-    lv_obj_set_style_pad_ver(ta, ui_screen_is_landscape() ? 4 : 7, 0);
+    lv_obj_set_style_pad_ver(ta, ui_screen_is_landscape() ? 8 : 9, 0);
 }
 
 /* 二级页大标题头：返回按钮（back_cb 为 NULL 时不显示，用于 Tab 主页）+ 标题 + 副标题 */
@@ -230,7 +248,7 @@ static inline lv_obj_t *ui_create_page_header(lv_obj_t *parent, const char *titl
     /* 圆形返回按钮（仅覆盖页） */
     if (back_cb) {
         lv_obj_t *back = lv_btn_create(header);
-        lv_coord_t back_sz = land ? 38 : 44;
+        lv_coord_t back_sz = land ? 40 : 44;
         lv_obj_set_size(back, back_sz, back_sz);
         lv_obj_set_style_bg_color(back, UI_COLOR_CARD, 0);
         lv_obj_set_style_radius(back, LV_RADIUS_CIRCLE, 0);
@@ -258,6 +276,8 @@ static inline lv_obj_t *ui_create_page_header(lv_obj_t *parent, const char *titl
     lv_label_set_text(t, title);
     lv_obj_set_style_text_font(t, land ? UI_FONT_BODY : UI_FONT_TITLE, 0);
     lv_obj_set_style_text_color(t, UI_COLOR_TEXT, 0);
+    lv_obj_set_width(t, LV_PCT(100));
+    lv_label_set_long_mode(t, LV_LABEL_LONG_DOT);
 
     if (subtitle && subtitle[0]) {
         lv_obj_t *s = lv_label_create(col);
@@ -286,10 +306,11 @@ static inline void ui_create_tab_root_header_bind(lv_obj_t *content, const char 
     if (ui_screen_is_landscape()) {
         return;
     }
-    lv_obj_t *header = ui_create_page_header(content, tr(zh_title), subtitle, NULL);
+    lv_obj_t *header = ui_create_page_header(content, tr(zh_title), tr(subtitle), NULL);
     lv_obj_t *col = lv_obj_get_child(header, 0);   /* back_cb=NULL → 首子即标题列 */
     if (col) {
         tr_bind(lv_obj_get_child(col, 0), zh_title);
+        if (subtitle && subtitle[0]) tr_bind(lv_obj_get_child(col, 1), subtitle);
     }
 }
 
@@ -489,28 +510,28 @@ static inline lv_obj_t *ui_create_btn(lv_obj_t *parent, const char *text,
     }
     lv_obj_set_height(btn, h);
 
-    lv_color_t bg, fg;
+    const bool light = ui_theme_get_mode() == UI_THEME_LIGHT;
+    const bool outline = style == UI_BTN_OUTLINE;
+    const bool solid = !outline && style != UI_BTN_SUBTLE;
+    lv_color_t bg;
     switch (style) {
-    case UI_BTN_SUCCESS: bg = UI_COLOR_SUCCESS; fg = lv_color_white(); break;
-    case UI_BTN_DANGER:  bg = UI_COLOR_DANGER;  fg = lv_color_white(); break;
-    case UI_BTN_OUTLINE: bg = UI_COLOR_BG; fg = UI_COLOR_PRIMARY; break;
-    case UI_BTN_SUBTLE:  bg = UI_COLOR_CARD_HI; fg = UI_COLOR_TEXT; break;
-    default:             bg = UI_COLOR_PRIMARY; fg = lv_color_white(); break;
+    case UI_BTN_SUCCESS: bg = UI_COLOR_SUCCESS; break;
+    case UI_BTN_DANGER:  bg = UI_COLOR_DANGER; break;
+    case UI_BTN_OUTLINE: bg = light ? UI_COLOR_CARD : UI_COLOR_BG; break;
+    case UI_BTN_SUBTLE:  bg = UI_COLOR_CARD_HI; break;
+    default:             bg = UI_COLOR_PRIMARY; break;
     }
-
-    /* 高纯度黄/橙/青/青柠仍需保证按钮文字对比度。 */
-    if (style == UI_BTN_FILLED || style == UI_BTN_SUCCESS || style == UI_BTN_DANGER) {
-        fg = lv_color_luminance(bg) >= 145 ? lv_color_hex(0x17202A) : lv_color_white();
-    }
+    lv_color_t fg = solid ? ui_on_fill(bg) : outline ? UI_COLOR_PRIMARY : UI_COLOR_TEXT;
 
     lv_obj_set_style_bg_color(btn, bg, 0);
-    lv_obj_set_style_bg_opa(btn, style == UI_BTN_OUTLINE ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(btn, outline && !light ? LV_OPA_TRANSP : LV_OPA_COVER, 0);
     lv_obj_set_style_radius(btn, UI_BTN_RADIUS, 0);
     lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_set_style_border_width(btn, style == UI_BTN_OUTLINE ? 1 : 0, 0);
+    lv_obj_set_style_border_width(btn, outline ? 1 : 0, 0);
     lv_obj_set_style_border_color(btn, UI_COLOR_PRIMARY, 0);
-    /* 按下反馈 */
-    lv_obj_set_style_bg_color(btn, UI_COLOR_CARD_HI, LV_STATE_PRESSED);
+    lv_obj_set_style_bg_color(btn, solid ? ui_pressed_fill(bg) : UI_COLOR_CARD_HI,
+                              LV_STATE_PRESSED);
+    if (light) ui_style_light_disabled(btn, solid);
 
     lv_obj_t *label = lv_label_create(btn);
     lv_label_set_text(label, text);
@@ -544,7 +565,12 @@ static inline void ui_style_dropdown(lv_obj_t *dd)
     lv_obj_set_style_text_font(dd, UI_FONT_BODY, 0);
     lv_obj_set_style_text_color(dd, UI_COLOR_TEXT, 0);
     lv_obj_set_style_bg_color(dd, UI_COLOR_CARD_HI, 0);
-    lv_obj_set_style_border_color(dd, UI_COLOR_BORDER, 0);
+    const bool light = ui_theme_get_mode() == UI_THEME_LIGHT;
+    lv_obj_set_style_border_color(dd, light ? UI_COLOR_CONTROL : UI_COLOR_BORDER, 0);
+    if (light) {
+        lv_obj_set_style_border_color(dd, UI_COLOR_PRIMARY, LV_STATE_FOCUSED);
+        ui_style_light_disabled(dd, false);
+    }
     lv_obj_set_style_border_width(dd, 1, 0);
 
     lv_obj_t *list = lv_dropdown_get_list(dd);
@@ -556,7 +582,13 @@ static inline void ui_style_dropdown(lv_obj_t *dd)
     lv_obj_set_style_bg_color(list, UI_COLOR_CARD, LV_PART_MAIN);
     lv_obj_set_style_bg_opa(list, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_border_color(list, UI_COLOR_BORDER, LV_PART_MAIN);
-    lv_obj_set_style_bg_color(list, UI_COLOR_CARD_HI, LV_PART_SELECTED);   /* 选中项高亮 */
+    lv_obj_set_style_bg_color(list, light ? lv_color_mix(UI_COLOR_PRIMARY, UI_COLOR_CARD, 34)
+                                         : UI_COLOR_CARD_HI, LV_PART_SELECTED);
+    if (light) {
+        lv_obj_set_style_bg_opa(list, LV_OPA_COVER, LV_PART_SELECTED);
+        lv_obj_set_style_bg_color(list, lv_color_mix(UI_COLOR_PRIMARY, UI_COLOR_CARD, 55),
+                                  LV_PART_SELECTED | LV_STATE_PRESSED);
+    }
 }
 
 /* 文件列表容器：覆盖 lv_theme_default 默认底色，随调色板重建生效 */
@@ -595,8 +627,7 @@ static inline void ui_style_storage_chip(lv_obj_t *chip, bool selected)
     lv_obj_t *lbl = lv_obj_get_child(chip, 0);
     if (lbl) {
         lv_obj_set_style_text_color(lbl,
-            selected ? (lv_color_luminance(UI_COLOR_PRIMARY) >= 145
-                        ? lv_color_hex(0x17202A) : lv_color_white())
+            selected ? ui_on_fill(UI_COLOR_PRIMARY)
                      : UI_COLOR_TEXT, 0);
     }
 }
@@ -688,10 +719,11 @@ static inline lv_obj_t *ui_create_section_title_bind(lv_obj_t *parent, const cha
 static inline lv_obj_t *ui_create_page_header_bind(lv_obj_t *parent, const char *zh_title,
                                                    const char *subtitle, lv_event_cb_t back_cb)
 {
-    lv_obj_t *header = ui_create_page_header(parent, tr(zh_title), subtitle, back_cb);
+    lv_obj_t *header = ui_create_page_header(parent, tr(zh_title), tr(subtitle), back_cb);
     lv_obj_t *col = lv_obj_get_child(header, back_cb ? 1 : 0);
     if (col) {
         tr_bind(lv_obj_get_child(col, 0), zh_title);
+        if (subtitle && subtitle[0]) tr_bind(lv_obj_get_child(col, 1), subtitle);
     }
     return header;
 }

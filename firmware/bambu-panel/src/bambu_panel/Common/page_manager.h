@@ -36,7 +36,7 @@ extern "C" {
 
 #define PM_MAX_DEPTH  8       /* 导航栈深（含 Tab 根页）*/
 #define PM_MAX_TABS   6
-#define PM_CACHE_MAX  4       /* KEEP_ALIVE 弹出缓存上限（LRU）*/
+#define PM_CACHE_MAX  5       /* KEEP_ALIVE 弹出缓存上限（LRU）*/
 #define PM_PARAMS_MAX 64      /* pm_push_params 值拷贝上限 */
 
 /* ── 缓存策略（page_t.cache；默认 0 = 现行为） ── */

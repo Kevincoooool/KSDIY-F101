@@ -10,14 +10,22 @@
  * KSDIY 通用应用模板 - 系统设置页 Presenter 实现
  */
 #include "Settings.h"
+#include "HAL_WiFi.h"
 #include "SettingsModel.h"
 #include "SettingsView.h"
+#include "app_settings.h"
 #include "ui_power_menu.h"
+#include "ui_dispatch.h"
 
 #include <stdio.h>
 #include <string.h>
+#include <console.h>
+
+#include "bambu_scroll.h"
+extern void ksdiy_display_profile(bool reset);
 
 #include "../WifiScan/WifiScan.h"
+#include "../About/About.h"
 #include "i18n.h"
 #include "ui_keyboard.h"
 #include "data_bridge.h"
@@ -54,19 +62,35 @@ static void on_wifi_connect(lv_event_t *e)
         return;
     }
 
-    SettingsModel_SaveWifiCreds(ssid, pass);
-    SettingsModel_ConnectWifiAsync(ssid, pass);
+    esp_err_t rc = SettingsModel_ConnectWifiAsync(ssid, pass);
+    if (rc != ESP_OK) {
+        ui_toast(tr(HAL_WiFi_ReasonText(rc)), UI_TOAST_ERROR);
+        return;
+    }
     ui_toast(tr("正在连接 WiFi..."), UI_TOAST_INFO);
     bridge_add_log(tr("[WiFi] 连接中: %s"), ssid);
 }
 
-static void on_wifi_disconnect(lv_event_t *e)
+static void do_wifi_disconnect(void *ctx)
 {
-    (void)e;
+    (void)ctx;
     SettingsModel_DisconnectWifi();
     SettingsModel_ClearWifiCreds();
     lv_textarea_set_text(s_settings.view.txt_pass, "");
     ui_toast(tr("已断开并清除保存的 WiFi"), UI_TOAST_INFO);
+}
+
+static void on_wifi_disconnect(lv_event_t *event)
+{
+    (void)event;
+    ui_confirm_dialog(tr("断开并清除"), tr("断开 WiFi 并清除此设备保存的凭据？"),
+                      tr("断开并清除"), do_wifi_disconnect, NULL);
+}
+
+static void on_about(lv_event_t *event)
+{
+    (void)event;
+    pm_push(&page_about);
 }
 
 static void on_wifi_scan(lv_event_t *e)
@@ -77,6 +101,9 @@ static void on_wifi_scan(lv_event_t *e)
 
 /* ── 系统 ── */
 
+#ifdef KSDIY_DUAL_PANEL
+#include "ksdiy_dual_ui.inc"
+#endif
 static void do_reboot(void *ctx)
 {
     (void)ctx;
@@ -162,20 +189,10 @@ static void on_language(lv_event_t *e)
     pm_retranslate();
 }
 
-/* 动态文案重算（on_language 钩子，pm_retranslate 自动回调）：
- * WiFi 状态快照 + 输入框占位符 + 方向下拉选项（非 label 控件不进绑定表） */
 static void settings_on_language(void *user_data)
 {
     (void)user_data;
-    SettingsView_t *v = &s_settings.view;
-
     settings_refresh();
-    lv_textarea_set_placeholder_text(v->txt_ssid, tr("WiFi 名称 (SSID)"));
-    lv_textarea_set_placeholder_text(v->txt_pass, tr("WiFi 密码"));
-
-    uint8_t rot = SettingsModel_GetRotation();
-    lv_dropdown_set_options(v->dd_rot, tr("竖屏\n横屏 90°\n竖屏 180°\n横屏 270°"));
-    lv_dropdown_set_selected(v->dd_rot, rot <= 3 ? rot : 0);
 }
 
 /* ── 配色切换：先落盘 + 换活动调色板，再延迟一拍重建外壳
@@ -237,6 +254,18 @@ static void on_rotation(lv_event_t *e)
     lv_timer_set_repeat_count(t, 1);
 }
 
+static void on_screen_idle(lv_event_t *event)
+{
+    lv_obj_t *dropdown = lv_event_get_target_obj(event);
+    uint16_t choice = lv_dropdown_get_selected(dropdown);
+    if (choice == settings_get()->screen_idle) return;
+    settings_set_screen_idle((uint8_t)choice);
+    if (settings_last_save_error() != ESP_OK) {
+        lv_dropdown_set_selected(dropdown, settings_get()->screen_idle);
+        ui_toast(tr("保存息屏时间失败，请重试"), UI_TOAST_ERROR);
+    }
+}
+
 /* ── 状态刷新 ── */
 
 static void settings_refresh(void)
@@ -245,24 +274,58 @@ static void settings_refresh(void)
     settings_net_snapshot_t snap;
     SettingsModel_GetNetSnapshot(&snap);
 
-    if (snap.wifi_connected) {
-        lv_label_set_text(v->lbl_wifi_state, snap.wifi_ssid);
-        lv_obj_set_style_text_color(v->lbl_wifi_state, UI_COLOR_SUCCESS, 0);
-        lv_label_set_text(v->lbl_wifi_ip, snap.wifi_ip);
-    } else {
-        lv_label_set_text(v->lbl_wifi_state, tr("未连接"));
-        lv_obj_set_style_text_color(v->lbl_wifi_state, UI_COLOR_TEXT_SEC, 0);
-        lv_label_set_text(v->lbl_wifi_ip, "");
-    }
-
-    lv_label_set_text(v->lbl_devid, snap.device_id);
+    const char *state = snap.wifi_connected ? snap.wifi_ssid : tr("未连接");
+    const char *ip = snap.wifi_connected ? snap.wifi_ip : "";
+    lv_color_t color = snap.wifi_connected ? UI_COLOR_SUCCESS : UI_COLOR_TEXT_SEC;
+    if (strcmp(lv_label_get_text(v->lbl_wifi_state), state) != 0)
+        lv_label_set_text(v->lbl_wifi_state, state);
+    if (!lv_color_eq(lv_obj_get_style_text_color(v->lbl_wifi_state, 0), color))
+        lv_obj_set_style_text_color(v->lbl_wifi_state, color, 0);
+    if (strcmp(lv_label_get_text(v->lbl_wifi_ip), ip) != 0)
+        lv_label_set_text(v->lbl_wifi_ip, ip);
+    if (strcmp(lv_label_get_text(v->lbl_devid), snap.device_id) != 0)
+        lv_label_set_text(v->lbl_devid, snap.device_id);
 }
 
 static void settings_timer_cb(lv_timer_t *timer)
 {
     (void)timer;
-    settings_refresh();
+    if (!lv_obj_is_scrolling(s_settings.view.content)) settings_refresh();
 }
+
+static void settings_set_scroll_reuse(void *enabled)
+{
+    bambu_scroll_set_reuse((bool)(intptr_t)enabled);
+}
+
+static void settings_scroll_step(void *direction)
+{
+    lv_obj_t *c = s_settings.view.content;
+    if (!pm_page_is_top(&page_settings) || !c) return;
+    int32_t y = lv_obj_get_scroll_y(c);
+    int32_t step = lv_obj_get_height(c) / 2;
+    if ((intptr_t)direction < 0) step = -step;
+    lv_obj_scroll_to_y(c, LV_CLAMP(0, y + step, y + lv_obj_get_scroll_bottom(c)), LV_ANIM_ON);
+}
+
+static int bambu_scroll(int argc, char **argv)
+{
+    if (argc != 2) return -1;
+    if (!strcmp(argv[1], "open")) { pm_switch_tab(4); return 0; }
+    if (!strcmp(argv[1], "profile") || !strcmp(argv[1], "reset")) {
+        ksdiy_display_profile(!strcmp(argv[1], "reset"));
+        return 0;
+    }
+    if (!strcmp(argv[1], "reuse_on"))
+        return ui_post(settings_set_scroll_reuse, (void *)(intptr_t)1) ? 0 : -1;
+    if (!strcmp(argv[1], "reuse_off"))
+        return ui_post(settings_set_scroll_reuse, NULL) ? 0 : -1;
+    if (!strcmp(argv[1], "down") || !strcmp(argv[1], "up"))
+        return ui_post(settings_scroll_step,
+                       (void *)(intptr_t)(!strcmp(argv[1], "down") ? 1 : -1)) ? 0 : -1;
+    return -1;
+}
+FINSH_FUNCTION_EXPORT_ALIAS(bambu_scroll,bambu_scroll,Settings scroll and display timing);
 
 /* ── 页面生命周期 ── */
 
@@ -277,13 +340,14 @@ static lv_obj_t *settings_page_create(lv_obj_t *parent, void *user_data)
 
     SettingsView_Create(&s_settings.view, parent, saved_ssid, saved_pass,
                         SettingsModel_GetBrightness(), SettingsModel_GetLanguage(),
-                        SettingsModel_GetTheme(), SettingsModel_GetRotation(),
+                        SettingsModel_GetTheme(), SettingsModel_GetRotation(), settings_get()->screen_idle,
                         SettingsModel_GetVoice(), SettingsModel_GetTouchSound(),
                         SettingsModel_GetVolume(),
                         on_wifi_scan, on_wifi_connect, on_wifi_disconnect,
-                        on_brightness, on_language, on_theme, on_rotation,
-                        on_voice, on_touch_sound, on_volume, on_reboot, on_shutdown);
+                        on_brightness, on_language, on_theme, on_rotation, on_screen_idle,
+                        on_voice, on_touch_sound, on_volume, on_about, on_reboot, on_shutdown);
 
+    bambu_scroll_bind(s_settings.view.content, UI_COLOR_BG);
     s_settings.timer = lv_timer_create(settings_timer_cb, 1000, NULL);
     settings_refresh();
     return s_settings.view.root;
@@ -292,18 +356,22 @@ static lv_obj_t *settings_page_create(lv_obj_t *parent, void *user_data)
 static void settings_page_destroy(void *user_data)
 {
     (void)user_data;
+    bambu_scroll_pause(s_settings.view.root);
     if (s_settings.timer) {
         lv_timer_delete(s_settings.timer);
         s_settings.timer = NULL;
     }
     /* 键盘挂在顶层图层，不随页面销毁，需显式收起 */
     ui_keyboard_hide();
+    s_settings.view.txt_ssid = NULL;
+    s_settings.view.txt_pass = NULL;
 }
 
 /* 被覆盖/转场开始 → 暂停刷新 + 收键盘（KEEP_ALIVE 弹出不走 destroy） */
 static void settings_on_pause(void *user_data)
 {
     (void)user_data;
+    bambu_scroll_pause(s_settings.view.root);
     if (s_settings.timer) {
         lv_timer_pause(s_settings.timer);
     }
@@ -314,6 +382,7 @@ static void settings_on_pause(void *user_data)
 static void settings_on_resume(void *user_data)
 {
     (void)user_data;
+    bambu_scroll_resume(s_settings.view.root);
     if (s_settings.timer) {
         lv_timer_resume(s_settings.timer);
     }

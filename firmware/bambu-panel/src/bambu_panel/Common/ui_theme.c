@@ -35,64 +35,45 @@ const ui_palette_t g_ui_pal_dark = {
     .bg_bar    = LV_COLOR_MAKE(0x1C, 0x1C, 0x1C),
     .card      = LV_COLOR_MAKE(0x23, 0x23, 0x23),
     .card_hi   = LV_COLOR_MAKE(0x30, 0x30, 0x30),
-    .primary   = LV_COLOR_MAKE(0x00, 0xAE, 0x42),
-    .accent    = LV_COLOR_MAKE(0x00, 0xAE, 0x42),
+    .primary   = LV_COLOR_MAKE(0x00, 0xE6, 0x76),
+    .accent    = LV_COLOR_MAKE(0x00, 0xE6, 0x76),
     .success   = LV_COLOR_MAKE(0x00, 0xAE, 0x42),
     .danger    = LV_COLOR_MAKE(0xE5, 0x4B, 0x4B),
     .warning   = LV_COLOR_MAKE(0xF0, 0x9A, 0x17),
     .text      = LV_COLOR_MAKE(0xF2, 0xF2, 0xF2),
     .text_sec  = LV_COLOR_MAKE(0xA3, 0xA3, 0xA3),
     .border    = LV_COLOR_MAKE(0x38, 0x38, 0x38),
+    .control   = LV_COLOR_MAKE(0x38, 0x38, 0x38),
     .track     = LV_COLOR_MAKE(0x3A, 0x3A, 0x3A),
 };
 
 const ui_palette_t g_ui_pal_light = {
-    .bg        = LV_COLOR_MAKE(0xF3, 0xF4, 0xF5),
+    .bg        = LV_COLOR_MAKE(0xEE, 0xF2, 0xF4),
     .bg_bar    = LV_COLOR_MAKE(0xFF, 0xFF, 0xFF),
     .card      = LV_COLOR_MAKE(0xFF, 0xFF, 0xFF),
-    .card_hi   = LV_COLOR_MAKE(0xF0, 0xF1, 0xF2),
-    .primary   = LV_COLOR_MAKE(0x00, 0xAE, 0x42),
-    .accent    = LV_COLOR_MAKE(0x00, 0xAE, 0x42),
-    .success   = LV_COLOR_MAKE(0x00, 0xAE, 0x42),
-    .danger    = LV_COLOR_MAKE(0xD8, 0x3D, 0x3D),
-    .warning   = LV_COLOR_MAKE(0xD9, 0x87, 0x13),
-    .text      = LV_COLOR_MAKE(0x1A, 0x1A, 0x1A),
-    .text_sec  = LV_COLOR_MAKE(0x75, 0x75, 0x75),
-    .border    = LV_COLOR_MAKE(0xE8, 0xE9, 0xEB),
-    .track     = LV_COLOR_MAKE(0xE5, 0xE7, 0xE8),
+    .card_hi   = LV_COLOR_MAKE(0xE6, 0xED, 0xF0),
+    .primary   = LV_COLOR_MAKE(0x00, 0x64, 0x3D),
+    .accent    = LV_COLOR_MAKE(0x00, 0x64, 0x3D),
+    .success   = LV_COLOR_MAKE(0x00, 0x64, 0x3D),
+    .danger    = LV_COLOR_MAKE(0xA8, 0x24, 0x30),
+    .warning   = LV_COLOR_MAKE(0x85, 0x4B, 0x00),
+    .text      = LV_COLOR_MAKE(0x16, 0x24, 0x2A),
+    .text_sec  = LV_COLOR_MAKE(0x40, 0x51, 0x59),
+    .border    = LV_COLOR_MAKE(0xBC, 0xCA, 0xCF),
+    .control   = LV_COLOR_MAKE(0x70, 0x81, 0x87),
+    .track     = LV_COLOR_MAKE(0xC7, 0xD4, 0xD9),
 };
 
-static ui_palette_t s_brand_dark;    /* 品牌色覆盖副本（RAM，set_brand 后启用） */
-static ui_palette_t s_brand_light;
-static bool s_branded = false;
 static ui_theme_mode_t s_mode = UI_THEME_DARK;
-static const ui_palette_t *s_pal = &g_ui_pal_dark;
 
 const ui_palette_t *ui_palette(void)
 {
-    return s_pal;
-}
-
-void ui_theme_set_brand(lv_color_t primary, lv_color_t accent)
-{
-    s_brand_dark = g_ui_pal_dark;
-    s_brand_dark.primary = primary;
-    s_brand_dark.accent = accent;
-    s_brand_light = g_ui_pal_light;
-    s_brand_light.primary = primary;
-    s_brand_light.accent = accent;
-    s_branded = true;
-    ui_theme_set_mode(s_mode);   /* 立即切换到品牌副本 */
+    return s_mode == UI_THEME_LIGHT ? &g_ui_pal_light : &g_ui_pal_dark;
 }
 
 void ui_theme_set_mode(ui_theme_mode_t mode)
 {
     s_mode = mode;
-    if (s_branded) {
-        s_pal = (mode == UI_THEME_LIGHT) ? &s_brand_light : &s_brand_dark;
-    } else {
-        s_pal = (mode == UI_THEME_LIGHT) ? &g_ui_pal_light : &g_ui_pal_dark;
-    }
 }
 
 ui_theme_mode_t ui_theme_get_mode(void)
@@ -152,11 +133,112 @@ static void *font_zip_realloc(FT_Memory memory, long old_size,
     return new_size > 0 ? lv_realloc(block, (size_t)new_size) : NULL;
 }
 
+/* The uncompressed TTF lives inside the active NOR RTOS image. Read it
+ * through LVGL's small file cache. Lend its RAM copy to the camera only
+ * after comparing every byte against the active, bounded TOC entry. */
+#ifdef KSDIY_HOST_PREVIEW
+/* The host embeds a font and has neither NOR partitions nor a DMA pool. */
+#define BB_FONT_FILE "T:/bambu.ttf"
+static bool bb_nor_font(uint32_t bytes) { (void)bytes; return false; }
+void *bb_font_scratch(void) { return NULL; }
+#else
+#include <blkpart.h>
+#include <env.h>
+#include "hal_cache.h"
+extern ssize_t blkpart_read(struct part *,uint32_t,uint32_t,void *);
+extern const uint8_t __text_start__[];
+extern const uint8_t ksdiy_ui_ttf_reserve_end[];
+#include "ksdiy_ui_font.h"
+static struct part *font_slot;
+static uint32_t font_offset;
+#define BB_FONT_FILE "T:/bambu.ttf"
+void *bb_font_scratch(void)
+{
+    return font_slot ? (void *)ksdiy_ui_ttf_start : NULL;
+}
+static void *bb_open(lv_fs_drv_t *drv,const char *path,lv_fs_mode_t mode)
+{
+    (void)drv;
+    if(mode!=LV_FS_MODE_RD || strcmp(path,"/bambu.ttf")) return NULL;
+    return lv_malloc_zeroed(sizeof(uint32_t));
+}
+static lv_fs_res_t bb_close(lv_fs_drv_t *drv,void *f)
+{
+    (void)drv;lv_free(f);return LV_FS_RES_OK;
+}
+static lv_fs_res_t bb_read(lv_fs_drv_t *drv,void *f,void *buf,uint32_t n,uint32_t *got)
+{
+    (void)drv;
+    uint32_t *pos=f,left=ksdiy_ui_ttf_raw_size-*pos;
+    *got=0;
+    if(n>left)n=left;
+    if(n && blkpart_read(font_slot,font_offset+*pos,n,buf)!=(ssize_t)n)return LV_FS_RES_FS_ERR;
+    *got=n;*pos+=n;return LV_FS_RES_OK;
+}
+static lv_fs_res_t bb_seek(lv_fs_drv_t *drv,void *f,uint32_t pos,lv_fs_whence_t how)
+{
+    (void)drv;
+    uint32_t base=how==LV_FS_SEEK_SET?0:how==LV_FS_SEEK_CUR?*(uint32_t*)f:ksdiy_ui_ttf_raw_size;
+    if(base+pos>ksdiy_ui_ttf_raw_size)return LV_FS_RES_INV_PARAM;
+    *(uint32_t*)f=base+pos;return LV_FS_RES_OK;
+}
+static lv_fs_res_t bb_tell(lv_fs_drv_t *drv,void *f,uint32_t *pos)
+{
+    (void)drv;*pos=*(uint32_t*)f;return LV_FS_RES_OK;
+}
+static bool bb_nor_font(uint32_t bytes)
+{
+    const uint32_t reserve=(uint32_t)(ksdiy_ui_ttf_reserve_end-ksdiy_ui_ttf_start);
+    if(reserve<KSDIY_BAMBU_FONT_RESERVE || ((uintptr_t)ksdiy_ui_ttf_start&4095))return false;
+    struct part *b=get_part_by_name("bootB"),*part=get_part_by_name("bootA");
+    if(b && b->bytes){
+        if(fw_env_open())return false;
+        const char *slot=fw_getenv("boot_partition");
+        if(slot && !strcmp(slot,"bootB"))part=b;
+        else if(!slot || strcmp(slot,"bootA"))part=NULL;
+        fw_env_close();
+    }
+    uint32_t item[18];
+    if(!part || blkpart_read(part,432,sizeof(item),item)!=sizeof(item) || memcmp(item,"rtos",5))return false;
+    uint32_t rel=(uintptr_t)ksdiy_ui_ttf_start-(uintptr_t)__text_start__;
+    if(item[16]>part->bytes || item[17]>part->bytes-item[16] || rel>item[17] || bytes>item[17]-rel)return false;
+    uint32_t offset=item[16]+rel;
+    uint8_t *check=lv_malloc(8192);
+    if(!check)return false;
+    bool valid=true;
+    for(uint32_t i=0;i<bytes;i+=8192){
+        uint32_t n=bytes-i<8192?bytes-i:8192;
+        if(blkpart_read(part,offset+i,n,check)!=(ssize_t)n || memcmp(check,ksdiy_ui_ttf_start+i,n)){valid=false;break;}
+    }
+    lv_free(check);
+    if(!valid)return false;
+    static lv_fs_drv_t driver;
+    lv_fs_drv_init(&driver);driver.letter='T';driver.cache_size=2048;
+    driver.open_cb=bb_open;driver.close_cb=bb_close;driver.read_cb=bb_read;
+    driver.seek_cb=bb_seek;driver.tell_cb=bb_tell;
+    lv_fs_drv_register(&driver);
+    hal_dcache_clean_invalidate((unsigned long)ksdiy_ui_ttf_start,reserve);
+    font_offset=offset; font_slot=part;
+    printf("[X2D] verified NOR font %u bytes\n",bytes);
+    return true;
+}
+
+#endif
+
 static bool font_buffer_init(void)
 {
     if (s_ft_path_ready) return true;
     const uint32_t packed_size = (uint32_t)(ksdiy_ui_ttf_end - ksdiy_ui_ttf_start);
     FT_ULong raw_size = ksdiy_ui_ttf_raw_size;
+    if(packed_size==raw_size){
+        if(!bb_nor_font(packed_size)){
+            printf("[X2D] font stays in memory, insufficient DMA workspace for 720p\n");
+            s_ft_buf=(uint8_t *)ksdiy_ui_ttf_start;
+            lv_fs_make_path_from_buffer(&s_ft_path,LV_FS_MEMFS_LETTER,s_ft_buf,packed_size);
+        }
+        s_ft_path_ready=true;
+        return true;
+    }
     struct FT_MemoryRec_ memory = {
         .user = NULL, .alloc = font_zip_alloc,
         .free = font_zip_free, .realloc = font_zip_realloc
@@ -184,7 +266,7 @@ static bool font_buffer_init(void)
 static lv_font_t *ft_create_px(int px)
 {
     if (!font_buffer_init()) return NULL;
-    return lv_freetype_font_create((const char *)&s_ft_path,
+    return lv_freetype_font_create(s_ft_buf ? (const char *)&s_ft_path : BB_FONT_FILE,
                                   LV_FREETYPE_FONT_RENDER_MODE_BITMAP,
                                   px, LV_FREETYPE_FONT_STYLE_NORMAL);
 }
@@ -316,13 +398,10 @@ static void toast_set_opa_cb(void *var, int32_t v)
     lv_obj_set_style_bg_opa(obj, (lv_opa_t)v, 0);
 }
 
-static void toast_timer_cb(lv_timer_t *t)
+/* A replacement must never inherit the previous toast's expiry. */
+static void toast_deleted(lv_event_t *e)
 {
-    lv_timer_delete(t);
-    if (s_toast) {
-        lv_obj_delete(s_toast);
-        s_toast = NULL;
-    }
+    if (lv_event_get_target(e) == s_toast) s_toast = NULL;
 }
 
 void ui_toast(const char *text, ui_toast_type_t type)
@@ -357,6 +436,7 @@ void ui_toast(const char *text, ui_toast_type_t type)
     lv_obj_set_style_pad_hor(s_toast, 16, 0);
     lv_obj_set_style_pad_ver(s_toast, 10, 0);
     lv_obj_clear_flag(s_toast, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(s_toast, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_shadow_width(s_toast, 0, 0);
 
     lv_obj_t *label = lv_label_create(s_toast);
@@ -383,7 +463,8 @@ void ui_toast(const char *text, ui_toast_type_t type)
     lv_anim_set_duration(&a, 180);
     lv_anim_start(&a);
 
-    lv_timer_create(toast_timer_cb, 2600, NULL);
+    lv_obj_add_event_cb(s_toast, toast_deleted, LV_EVENT_DELETE, NULL);
+    lv_obj_delete_delayed(s_toast, type == UI_TOAST_ERROR ? 3600 : 2600);
 }
 
 /* ──────────────────── 确认对话框（经 ui_modal 统一层） ──────────────────── */
@@ -400,10 +481,11 @@ typedef struct {
 static void confirm_ok_cb(lv_event_t *e)
 {
     ui_confirm_ctx_t *c = (ui_confirm_ctx_t *)lv_event_get_user_data(e);
+    lv_obj_t *card = c->card;
     if (c->on_ok) {
         c->on_ok(c->ctx);
     }
-    ui_modal_close(c->card);
+    ui_modal_close(card);
 }
 
 static void confirm_cancel_cb(lv_event_t *e)
@@ -438,7 +520,7 @@ static void confirm_build(lv_obj_t *card, void *ud)
     lv_obj_t *row = ui_create_row(card);
     lv_obj_set_style_pad_column(row, 10, 0);
 
-    ui_create_btn(row, tr("取消"), 0, UI_BTN_H_SM, UI_BTN_SUBTLE,
+    ui_create_btn_bind(row, "取消", 0, UI_BTN_H_SM, UI_BTN_SUBTLE,
                   confirm_cancel_cb, c);
     ui_create_btn(row, c->confirm ? c->confirm : tr("确定"), 0, UI_BTN_H_SM,
                   UI_BTN_SUCCESS, confirm_ok_cb, c);
@@ -451,6 +533,7 @@ void ui_confirm_dialog(const char *title, const char *body, const char *confirm,
         return;
     }
     ui_confirm_ctx_t *c = lv_malloc_zeroed(sizeof(ui_confirm_ctx_t));
+    if (!c) return;
     c->title = title;
     c->body = body;
     c->confirm = confirm;
@@ -463,5 +546,5 @@ void ui_confirm_dialog(const char *title, const char *body, const char *confirm,
         .user_data = c,
         .dim = LV_OPA_60,   /* 与旧版遮罩浓度一致 */
     };
-    ui_modal_open(&b);
+    if (!ui_modal_open(&b)) lv_free(c);
 }

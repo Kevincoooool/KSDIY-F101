@@ -1,0 +1,39 @@
+; F101S3 43V2 Bambu AB1. Initial USB provisioning only. Data volume moves to sector 0x7900.
+[mbr]
+size = 16
+
+[partition_start]
+
+[partition]
+    name         = env
+    size         = 128
+    downloadfile = "env.fex"
+    user_type    = 0x8000
+
+[partition]
+    name         = env-redund
+    size         = 128
+    downloadfile = "env.fex"
+    user_type    = 0x8000
+
+[partition]
+    name         = bootA
+    size         = 14336
+    downloadfile = "rtos_pkg_nor.fex"
+    user_type    = 0x8000
+
+[partition]
+    name         = res
+    size         = 512
+    downloadfile = "data_res.fex"
+    user_type    = 0x8000
+
+[partition]
+    name         = bootB
+    size         = 14336
+    user_type    = 0x8000
+
+[partition]
+    name         = UDISK
+    keydata      = 1
+    user_type    = 0x8100

@@ -24,6 +24,7 @@
 #include "ui_common.h"
 #include "ui_modal.h"
 #include "ui_theme.h"
+#include "ksdiy_power_key.h"
 
 static lv_obj_t *s_card;
 static lv_timer_t *shutdown_timer;
@@ -62,6 +63,8 @@ static void pwr_act(int act)
         esp_restart();
     } else if (act == 2) {
         ui_power_shutdown();
+    } else if (act == 3) {
+        ksdiy_power_key_idle_screen(true);
     }
 }
 
@@ -75,15 +78,17 @@ static void pwr_build(lv_obj_t *card, void *ud)
     (void)ud;
     s_card = card;
 
-    ui_create_label(card, tr("电源菜单"), UI_FONT_TITLE, UI_COLOR_TEXT);
+    ui_create_label_bind(card, "电源菜单", UI_FONT_TITLE, UI_COLOR_TEXT);
 
     lv_obj_t *row = ui_create_row(card);
     lv_obj_set_style_pad_column(row, 10, 0);
-    ui_create_btn(row, tr("取消"), 0, UI_BTN_H_SM, UI_BTN_SUBTLE,
+    ui_create_btn_bind(row, "取消", 0, UI_BTN_H_SM, UI_BTN_SUBTLE,
                   pwr_btn_cb, (void *)(intptr_t)0);
-    ui_create_btn(row, tr("重启"), 0, UI_BTN_H_SM, UI_BTN_OUTLINE,
+    ui_create_btn_bind(row, "息屏", 0, UI_BTN_H_SM, UI_BTN_SUBTLE,
+                       pwr_btn_cb, (void *)(intptr_t)3);
+    ui_create_btn_bind(row, "重启", 0, UI_BTN_H_SM, UI_BTN_OUTLINE,
                   pwr_btn_cb, (void *)(intptr_t)1);
-    ui_create_btn(row, tr("关机"), 0, UI_BTN_H_SM, UI_BTN_DANGER,
+    ui_create_btn_bind(row, "关机", 0, UI_BTN_H_SM, UI_BTN_DANGER,
                   pwr_btn_cb, (void *)(intptr_t)2);
 }
 

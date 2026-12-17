@@ -1,0 +1,13 @@
+#pragma once
+#include "esp_tls.h"
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+typedef bool (*bb_publish_fn)(const uint16_t *,unsigned,unsigned);
+/* Single stream worker only. Slot stays unpublished until the callback. */
+uint16_t *bb_begin_video_frame(unsigned w,unsigned h);
+typedef struct bb_video bb_video_t;
+bb_video_t *bb_video_create(bb_publish_fn publish);
+void bb_video_destroy(bb_video_t *);
+int bb_video_input(void *,const uint8_t *,size_t,bool);
+const char *bb_rtsp_run(esp_tls_t *,const char *,const char *,bb_publish_fn);

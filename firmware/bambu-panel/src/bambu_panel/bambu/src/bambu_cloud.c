@@ -7,6 +7,7 @@
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "HAL_WiFi.h"
+#include "ksdiy_power_key.h"
 #include "mqtt_client.h"
 #include "nvs.h"
 #include "FreeRTOS.h"
@@ -52,7 +53,6 @@ static bambu_cloud_view_t view;
 static bambu_cloud_device_t devices[BAMBU_CLOUD_DEVICE_MAX];
 static session_t session;
 static char media_codes[BAMBU_CLOUD_DEVICE_MAX][9];
-static bambu_lan_config_t media_profile;
 static char username[32];
 static char challenge_account[BAMBU_CLOUD_ACCOUNT_MAX];
 static int64_t resend_at, challenge_until;
@@ -67,6 +67,8 @@ typedef struct {
     bambu_status_t status;
     int64_t last_report;
     uint32_t media_ip;
+    /* Discovery is a per-serial routing hint only. Never cache credentials here. */
+    char discovered_ip[16];
     subscribe_state_t subscription;
     bool fresh_session;
     bool snapshot_sent;
@@ -282,6 +284,7 @@ static void stop_mqtt(void)
         reports[i].subscription = SUB_NEW;
         reports[i].snapshot_sent = false;
         reports[i].fresh_session = false;
+        bambu_filament_reset(&reports[i].status);
     }
     xSemaphoreGive(lock);
 }
@@ -416,8 +419,15 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                        report->subscription == SUB_PENDING)) {
             bambu_status_stream_t stream;
             bambu_status_stream_begin(&stream, (size_t)event->data_len);
-            if (bambu_status_stream_feed(&stream, event->data, (size_t)event->data_len) &&
-                bambu_status_stream_finish(&stream, &report->status)) {
+            if (!bambu_status_stream_feed(&stream,event->data,(size_t)event->data_len)) {
+                xSemaphoreGive(lock);
+                return;
+            }
+            if(report->fresh_session && esp_timer_get_time()-report->last_report>STATUS_FRESH_TIME)
+                bambu_filament_reset(&report->status);
+            bool base=bambu_status_stream_finish(&stream,&report->status);
+            /* AMS-only deltas have no scalar fields recognized by the stream parser. */
+            if (bambu_status_apply_report_json(&report->status,event->data,(size_t)event->data_len) || base) {
                 update_media_ip_locked(report, event->data, (size_t)event->data_len);
                 report->last_report = esp_timer_get_time();
                 report->fresh_session = true;
@@ -471,8 +481,11 @@ static int fetch_devices(const char *token, bambu_cloud_device_t *out,
         strcpy(d->serial, serial);
         display_text(d->name, sizeof(d->name), string_field(item, "name"));
         const char *model = string_field(item, "dev_product_name");
-        if (!*model) model = string_field(item, "dev_model_name");
-        display_text(d->model, sizeof(d->model), model);
+        const char *model_code = string_field(item, "dev_model_name");
+        const char *alt = string_field(item, "dev_model");
+        if (!*model_code || (bambu_model_from_devmodel(model_code) == BAMBU_MODEL_OTHER &&
+                            bambu_model_from_devmodel(alt) != BAMBU_MODEL_OTHER)) model_code = alt;
+        display_text(d->model, sizeof(d->model), bambu_model_display_name(model, model_code, serial));
         const char *code = string_field(item, "dev_access_code");
         size_t length = strspn(code, "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
         if (length == 8 && code[length + strspn(code + length, " \r\n\t")] == 0)
@@ -526,9 +539,14 @@ static int connect_catalog(const char *token, session_t *candidate)
         if (!strcmp(found[i].serial, session.selected)) index = i;
     xSemaphoreTake(lock, portMAX_DELAY);
     sync_reports_locked(found, used, candidate != NULL);
-    if (!used || strcmp(found[index].serial, media_profile.serial) ||
-        strcmp(found_codes[index], media_profile.access_code))
-        wipe(&media_profile, sizeof(media_profile));
+    for (unsigned i=0; i<used; ++i) {
+        unsigned old=0;
+        while (old<view.count && strcmp(found[i].serial,devices[old].serial)) ++old;
+        if (old==view.count || strcmp(found_codes[i],media_codes[old])) {
+            printer_report_t *r=report_for(found[i].serial);
+            if (r) r->discovered_ip[0]=0;
+        }
+    }
     memcpy(media_codes, found_codes, sizeof(media_codes));
     wipe(found_codes, sizeof(found_codes));
     memcpy(devices, found, sizeof(devices));
@@ -640,7 +658,6 @@ static void select_device(const command_t *command)
     free(candidate);
     if (!saved) { message("打印机选择未能保存"); return; }
     xSemaphoreTake(lock, portMAX_DELAY);
-    wipe(&media_profile, sizeof(media_profile));
     view.selected = command->index;
     message_locked("已切换打印机");
     xSemaphoreGive(lock);
@@ -659,7 +676,6 @@ static bool sign_out(void)
     username[0] = 0;
     xSemaphoreTake(lock, portMAX_DELAY);
     memset(reports, 0, sizeof(reports));
-    wipe(&media_profile, sizeof(media_profile));
     wipe(media_codes, sizeof(media_codes));
     view.count = view.selected = 0;
     view.signed_in = false;
@@ -694,6 +710,16 @@ static void worker(void *arg)
     unsigned attempt = 0;
     int64_t next_try = 0;
     for (;;) {
+        if (ksdiy_power_key_deep_standby()) {
+            /* Cloud reports for every bound printer keep the radio awake: close until wake. */
+            if (mqtt) {
+                stop_mqtt();
+                message("息屏省电中，亮屏后自动重连");
+            }
+            ksdiy_power_key_wait_awake(30000);
+            next_try = 0;
+            continue;
+        }
         if (!time_task_started && HAL_WiFi_IsConnected()) start_time();
         command_t command = {0};
         if (xQueueReceive(commands, &command, pdMS_TO_TICKS(500)) == pdTRUE) {
@@ -842,11 +868,8 @@ bool bambu_cloud_sign_out(void)
     return submit(&command);
 }
 
-bool bambu_cloud_media_credentials(const char *serial, bambu_lan_config_t *out)
+static bool media_credentials_locked(const char *serial, bambu_lan_config_t *out)
 {
-    memset(out, 0, sizeof(*out));
-    if (!lock || !serial || !*serial) return false;
-    xSemaphoreTake(lock, portMAX_DELAY);
     unsigned i = view.selected;
     bool ok = view.signed_in && i < view.count && media_codes[i][0] &&
               !strcmp(serial, devices[i].serial) && strlen(serial) < sizeof(out->serial);
@@ -855,13 +878,26 @@ bool bambu_cloud_media_credentials(const char *serial, bambu_lan_config_t *out)
         strlcpy(out->nickname, devices[i].name, sizeof(out->nickname));
         strlcpy(out->access_code, media_codes[i], sizeof(out->access_code));
         out->model = bambu_model_from_devmodel(devices[i].model);
+        if (out->model == BAMBU_MODEL_OTHER || bambu_model_from_serial(serial) == BAMBU_MODEL_P2S)
+            out->model = bambu_model_from_serial(serial);
         const printer_report_t *report = selected_report();
         uint32_t media_ip = report ? report->media_ip : 0;
         if (media_ip)
             snprintf(out->printer_ip, sizeof(out->printer_ip), "%u.%u.%u.%u",
                      media_ip & 255u, (media_ip >> 8) & 255u, (media_ip >> 16) & 255u, media_ip >> 24);
+        else if (report)
+            strlcpy(out->printer_ip, report->discovered_ip, sizeof(out->printer_ip));
         out->verify_printer = true;
     }
+    return ok;
+}
+
+bool bambu_cloud_media_credentials(const char *serial, bambu_lan_config_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!lock || !serial || !*serial) return false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool ok = media_credentials_locked(serial, out);
     xSemaphoreGive(lock);
     return ok;
 }
@@ -870,13 +906,13 @@ bool bambu_cloud_set_media(const bambu_lan_config_t *cfg)
 {
     if (!lock) return false;
     xSemaphoreTake(lock, portMAX_DELAY);
-    bool ok = !cfg || (view.signed_in && view.selected < view.count && cfg->verify_printer &&
-              !strcmp(cfg->serial, devices[view.selected].serial) &&
-              !strcmp(cfg->access_code, media_codes[view.selected]));
-    if (ok) {
-        wipe(&media_profile, sizeof(media_profile));
-        if (cfg) media_profile = *cfg;
-    }
+    printer_report_t *report = selected_report();
+    bool ok = !cfg || (view.signed_in && report && cfg->verify_printer &&
+              !strcmp(cfg->serial, report->serial) && cfg->access_code[0] &&
+              !strcmp(cfg->access_code, media_codes[view.selected]) &&
+              cfg->printer_ip[0] && strlen(cfg->printer_ip) < sizeof(report->discovered_ip));
+    if (ok && report)
+        strlcpy(report->discovered_ip, cfg ? cfg->printer_ip : "", sizeof(report->discovered_ip));
     xSemaphoreGive(lock);
     return ok;
 }
@@ -885,8 +921,9 @@ bool bambu_cloud_copy_media(bambu_lan_config_t *out)
 {
     if (!lock) return false;
     xSemaphoreTake(lock, portMAX_DELAY);
-    bool valid = view.signed_in && media_profile.printer_ip[0];
-    if (valid) *out = media_profile;
+    const printer_report_t *report = selected_report();
+    bool valid = report && report->discovered_ip[0] &&
+                 media_credentials_locked(report->serial, out);
     xSemaphoreGive(lock);
     return valid;
 }

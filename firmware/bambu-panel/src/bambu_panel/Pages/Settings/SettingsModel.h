@@ -11,6 +11,7 @@
  */
 #pragma once
 
+#include "esp_err.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -25,9 +26,8 @@ typedef struct {
 /* ── WiFi ── */
 bool SettingsModel_LoadWifiCreds(char *ssid, size_t ssid_size,
                                  char *pass, size_t pass_size);
-void SettingsModel_SaveWifiCreds(const char *ssid, const char *pass);
 void SettingsModel_ClearWifiCreds(void);
-void SettingsModel_ConnectWifiAsync(const char *ssid, const char *pass);
+esp_err_t SettingsModel_ConnectWifiAsync(const char *ssid, const char *pass);
 void SettingsModel_DisconnectWifi(void);
 
 /* ── 显示 / 声音 ── */

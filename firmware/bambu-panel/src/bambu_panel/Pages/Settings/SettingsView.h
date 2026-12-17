@@ -15,6 +15,7 @@
 
 typedef struct {
     lv_obj_t *root;
+    lv_obj_t *content;
 
     /* WiFi 卡 */
     lv_obj_t *txt_ssid;
@@ -34,12 +35,13 @@ typedef struct {
 void SettingsView_Create(SettingsView_t *v, lv_obj_t *parent,
                          const char *saved_ssid, const char *saved_pass,
                          uint8_t brightness, uint8_t language, uint8_t theme,
-                         uint8_t rotation, bool voice_on, bool touch_on,
+                         uint8_t rotation, uint8_t screen_idle, bool voice_on, bool touch_on,
                          uint8_t volume,
                          lv_event_cb_t on_scan, lv_event_cb_t on_connect,
                          lv_event_cb_t on_disconnect, lv_event_cb_t on_brightness,
                          lv_event_cb_t on_language, lv_event_cb_t on_theme,
-                         lv_event_cb_t on_rotation,
+                         lv_event_cb_t on_rotation, lv_event_cb_t on_screen_idle,
                          lv_event_cb_t on_voice, lv_event_cb_t on_touch_sound,
                          lv_event_cb_t on_volume,
-                         lv_event_cb_t on_reboot, lv_event_cb_t on_shutdown);
+                         lv_event_cb_t on_about, lv_event_cb_t on_reboot,
+                         lv_event_cb_t on_shutdown);

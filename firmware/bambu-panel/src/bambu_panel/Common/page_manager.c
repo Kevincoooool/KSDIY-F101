@@ -30,6 +30,7 @@
 #include "ui_common.h"
 #include "ui_bambu.h"
 #include "bambu_cloud.h"
+#include "bambu_scroll.h"
 #include "ui_dispatch.h"
 #include "ui_keyboard.h"
 #include "ui_modal.h"
@@ -44,6 +45,7 @@
 #include "statusbar.h"
 
 static const char *TAG = "page_mgr";
+extern void ksdiy_bambu_profile_tab(unsigned tab);
 
 /* ──────────────────── 内部状态 ──────────────────── */
 
@@ -87,6 +89,7 @@ static lv_obj_t *s_tab_btns[PM_MAX_TABS];
 static lv_obj_t *s_tab_icons[PM_MAX_TABS];     /* 图标/文字指针单独存：子对象顺序含指示条 */
 static lv_obj_t *s_tab_labels[PM_MAX_TABS];
 static lv_obj_t *s_tab_indicators[PM_MAX_TABS];
+static const char *tab_label_text(size_t i);
 static int s_cur_tab = 0;
 
 /* 在途导航上下文（转场锁保证同时最多一个；on_done 异步读取） */
@@ -150,9 +153,7 @@ static void dismiss_chrome_overlays(void)
     if (ui_keyboard_active()) {
         ui_keyboard_hide();
     }
-    while (ui_modal_is_open()) {
-        ui_modal_close_top();
-    }
+    ui_modal_close_all();
 }
 
 /* ──────────────────── 小工具 ──────────────────── */
@@ -312,36 +313,48 @@ static void entry_destroy(pm_entry_t *e)
     e->state = 0;
 }
 
-/* 对象入缓存（KEEP_ALIVE 弹出/换根用）：on_leave → HIDDEN → LRU 表 */
-static bool entry_to_cache(pm_entry_t *e)
+static bool is_tab_root(const page_t *page)
 {
-    if (!e->page || !e->obj) {
-        return false;
+    if (!s_cfg || !s_cfg->tabs) return false;
+    for (size_t i = 0; i < s_cfg->n_tabs; ++i) {
+        if (s_cfg->tabs[i].page == page) return true;
     }
-    if (e->page->on_leave) {
-        e->page->on_leave(e->page->user_data);
-    }
-    page_hide_offscreen(e->obj);
+    return false;
+}
 
-    /* 找空位；满则 LRU 逐出最旧（彻底销毁） */
-    int slot = -1, oldest = 0;
-    for (int i = 0; i < PM_CACHE_MAX; i++) {
-        if (!s_cache[i].page) {
-            slot = i;
-            break;
-        }
-        if (s_cache[i].stamp < s_cache[oldest].stamp) {
+/* Keep the frequently reused tab roots in the existing bounded cache.
+ * Secondary pages can share its free slots without evicting tab roots. */
+static int cache_slot_for(const page_t *page)
+{
+    int oldest = -1;
+    int oldest_tab = -1;
+    for (int i = 0; i < PM_CACHE_MAX; ++i) {
+        if (!s_cache[i].page) return i;
+        if (is_tab_root(s_cache[i].page)) {
+            if (oldest_tab < 0 || s_cache[i].stamp < s_cache[oldest_tab].stamp) oldest_tab = i;
+        } else if (oldest < 0 || s_cache[i].stamp < s_cache[oldest].stamp) {
             oldest = i;
         }
     }
-    if (slot < 0) {
-        pm_cache_ent_t *ev = &s_cache[oldest];
+    if (oldest >= 0) return oldest;
+    return is_tab_root(page) ? oldest_tab : -1;
+}
+
+/* 对象入缓存（KEEP_ALIVE 弹出/换根用）：on_leave → HIDDEN → LRU 表 */
+static bool entry_to_cache(pm_entry_t *e)
+{
+    if (!e->page || !e->obj) return false;
+    int slot = cache_slot_for(e->page);
+    if (slot < 0) return false;
+
+    if (e->page->on_leave) e->page->on_leave(e->page->user_data);
+    page_hide_offscreen(e->obj);
+
+    pm_cache_ent_t *ev = &s_cache[slot];
+    if (ev->page) {
         ESP_LOGI(TAG, "cache LRU evict: %s", ev->page->name);
-        if (ev->page->destroy) {
-            ev->page->destroy(ev->page->user_data);
-        }
+        if (ev->page->destroy) ev->page->destroy(ev->page->user_data);
         lv_obj_delete(ev->obj);
-        slot = oldest;
     }
     s_cache[slot].page = e->page;
     s_cache[slot].obj = e->obj;
@@ -350,6 +363,14 @@ static bool entry_to_cache(pm_entry_t *e)
     e->page = NULL;
     e->state = 0;
     return true;
+}
+
+static void entry_retire(pm_entry_t *entry)
+{
+    if (entry->page && entry->page->cache == PM_CACHE_KEEP_ALIVE && entry_to_cache(entry)) {
+        return;
+    }
+    entry_destroy(entry);
 }
 
 /* 从缓存取出（push/换根复用）：命中则摘表返回对象（调用方复显） */
@@ -427,22 +448,15 @@ static void push_done(void *ctx)
 static void pop_done(void *ctx)
 {
     (void)ctx;
-    pm_entry_t *from = s_nav.from;          /* = 旧栈顶 */
-    pm_entry_t *to = s_nav.to;              /* = 新栈顶（s_top-1） */
+    pm_entry_t *from = s_nav.from;
+    pm_entry_t *to = s_nav.to;
     s_nav.from = s_nav.to = NULL;
 
-    s_top--;                                /* 先收缩：from 槽变为"已弹出" */
-    if (from->page) {
-        if ((pm_cache_policy_t)from->page->cache == PM_CACHE_KEEP_ALIVE) {
-            entry_to_cache(from);
-        } else {
-            entry_destroy(from);
-        }
-    }
-    if (to && to->page) {
-        to->state = ST_ACTIVE;
-        call_resume(to);
-    }
+    /* A pop can remove several levels. The intermediate slots are already empty. */
+    s_top = (int)(to - s_stack);
+    entry_retire(from);
+    to->state = ST_ACTIVE;
+    call_resume(to);
 }
 
 /* replace / tab 换根完成：from_slot 整槽释放并写入 to */
@@ -454,13 +468,7 @@ static void swap_done(void *ctx)
     pm_entry_t *slot = s_nav.from_slot;     /* 目标槽（= 旧根槽位） */
     s_nav.from = s_nav.to = s_nav.from_slot = NULL;
 
-    if (from->page) {
-        if ((pm_cache_policy_t)from->page->cache == PM_CACHE_KEEP_ALIVE) {
-            entry_to_cache(from);
-        } else {
-            entry_destroy(from);
-        }
-    }
+    entry_retire(from);
     if (to && to->page) {
         *slot = *to;                        /* 新根落位（含对象/状态） */
         to->page = NULL;                    /* 清临时槽 */
@@ -471,6 +479,15 @@ static void swap_done(void *ctx)
 }
 
 /* ──────────────────── 导航实现 ──────────────────── */
+
+/* Live views can opt out in either direction without changing navigation. */
+static pm_transition_t page_motion(const page_t *from, const page_t *to,
+                                   pm_transition_t preferred)
+{
+    if ((from && from->transition == PM_TRANS_NONE) ||
+        (to && to->transition == PM_TRANS_NONE)) return PM_TRANS_NONE;
+    return preferred;
+}
 
 void pm_push(const page_t *page)
 {
@@ -542,7 +559,8 @@ static void push_impl(const page_t *page, const void *data, size_t len)
         .from = (from && from->obj) ? from->obj : NULL,
         .to = to->obj,
         .dir = PM_DIR_PUSH,
-        .type = (pm_transition_t)page->transition,
+        .type = page_motion(from ? from->page : NULL, to->page,
+                            (pm_transition_t)page->transition),
         .on_done = push_done,
     };
     if (!pm_trans_run(&tc)) {
@@ -562,11 +580,7 @@ static void pop_to_idx(int idx)
 
     /* 中间层（idx+1..s_top-1）：HIDDEN 无动画，直接处置 */
     for (int i = s_top - 1; i > idx; i--) {
-        if ((pm_cache_policy_t)s_stack[i].page->cache == PM_CACHE_KEEP_ALIVE) {
-            entry_to_cache(&s_stack[i]);
-        } else {
-            entry_destroy(&s_stack[i]);
-        }
+        entry_retire(&s_stack[i]);
     }
 
     /* to 复显（DESTROY_ON_LEAVE 被拆过则重建） */
@@ -592,7 +606,8 @@ static void pop_to_idx(int idx)
         .from = from->obj,
         .to = to->obj,
         .dir = PM_DIR_POP,
-        .type = (pm_transition_t)from->page->transition,
+        .type = page_motion(from ? from->page : NULL, to->page,
+                            (pm_transition_t)from->page->transition),
         .on_done = pop_done,
     };
     if (!pm_trans_run(&tc)) {
@@ -736,7 +751,8 @@ static void replace_impl(const page_t *page)
         .from = from->obj,
         .to = to->obj,
         .dir = PM_DIR_PUSH,
-        .type = (pm_transition_t)page->transition,
+        .type = page_motion(from ? from->page : NULL, to->page,
+                            (pm_transition_t)page->transition),
         .on_done = swap_done,
     };
     if (!pm_trans_run(&tc)) {
@@ -870,7 +886,8 @@ lv_obj_t *pm_page_slot(void)
 void pm_refresh_printer_ui(void)
 {
     pm_entry_t *t = top_entry();
-    const page_t *p = t ? t->page : NULL;
+    if (!t || t->state != ST_ACTIVE || pm_trans_busy()) return;
+    const page_t *p = t->page;
     if (p == &page_home) {
         home_ui_refresh();
     } else if (p == &page_job) {
@@ -882,32 +899,17 @@ void pm_refresh_printer_ui(void)
 
 /* ──────────────────── Tab 栏 ──────────────────── */
 
-static void tab_set_selected(int tab)
+static void tab_set_selected(int tab, bool selected)
 {
-    if (!s_cfg || !s_cfg->tabs) {
-        return;
+    if (!s_cfg || !s_cfg->tabs || tab < 0 || (size_t)tab >= s_cfg->n_tabs) return;
+    if (s_tab_btns[tab]) {
+        lv_obj_set_style_bg_opa(s_tab_btns[tab], selected ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
     }
-    for (size_t i = 0; i < s_cfg->n_tabs; i++) {
-        bool sel = ((int)i == tab);
-        if (s_tab_btns[i]) {
-            lv_obj_set_style_bg_color(s_tab_btns[i], sel ? lv_color_mix(UI_COLOR_ACCENT, UI_COLOR_BG_BAR, 28) : UI_COLOR_BG_BAR,
-                                      0);
-            lv_obj_set_style_bg_opa(s_tab_btns[i], sel ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-            lv_obj_set_style_border_width(s_tab_btns[i], 0, 0);
-            lv_obj_set_style_shadow_width(s_tab_btns[i], 0, 0);
-        }
-        if (s_tab_icons[i]) {
-            lv_obj_set_style_text_color(s_tab_icons[i], sel ? UI_COLOR_ACCENT : UI_COLOR_TEXT_SEC,
-                                        0);
-        }
-        if (s_tab_labels[i]) {
-            lv_obj_set_style_text_color(s_tab_labels[i], sel ? UI_COLOR_ACCENT : UI_COLOR_TEXT_SEC,
-                                        0);
-        }
-        if (s_tab_indicators[i]) {
-            lv_obj_set_style_bg_opa(s_tab_indicators[i], sel ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
-            lv_obj_set_style_bg_color(s_tab_indicators[i], UI_COLOR_ACCENT, 0);
-        }
+    lv_color_t text = selected ? UI_COLOR_ACCENT : UI_COLOR_TEXT_SEC;
+    if (s_tab_icons[tab]) lv_obj_set_style_text_color(s_tab_icons[tab], text, 0);
+    if (s_tab_labels[tab]) lv_obj_set_style_text_color(s_tab_labels[tab], text, 0);
+    if (s_tab_indicators[tab]) {
+        lv_obj_set_style_bg_opa(s_tab_indicators[tab], selected ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
     }
 }
 
@@ -925,7 +927,7 @@ static void root_build_instant(void)
     e->obj = entry_spawn(root);
     call_enter(e);
     call_resume(e);
-    tab_set_selected(s_cur_tab);
+    tab_set_selected(s_cur_tab, true);
     ESP_LOGI(TAG, "[PAGE] root: %s", root->name);
 }
 
@@ -939,45 +941,22 @@ static void stack_teardown(void)
     memset(s_stack, 0, sizeof(s_stack));
 }
 
-/* Tab 换根（转场版，switch_tab 用）：
- * 旧根转场退场，新根复用缓存或新建，完成后旧根按其策略处置 */
+/* Root tabs replace the content in one frame. Secondary pages keep their motion. */
 static void tab_switch_root(int tab)
 {
-    pm_dir_t dir = (tab > s_cur_tab) ? PM_DIR_TAB_NEXT : PM_DIR_TAB_PREV;
-    pm_entry_t *from = &s_stack[0];
+    pm_entry_t *root = &s_stack[0];
     const page_t *new_root = s_cfg->tabs[tab].page;
-
-    call_pause(from);
-    from->state = ST_LEAVING;
-
-    /* 新根临时占槽 1（栈此时已清空，s_top 归 -1 后重置） */
-    s_top = 0;   /* from 仍占槽 0 展示退场；to 用槽 1 */
-    pm_entry_t *to = &s_stack[1];
-    to->page = new_root;
-    to->state = ST_ENTERING;
-    to->obj = entry_spawn(new_root);
-    call_enter(to);
+    const char *old_name = root->page ? root->page->name : "-";
+    call_pause(root);
+    lv_obj_t *obj = cache_take(new_root);
+    entry_retire(root);
+    if (!obj) obj = new_root->create(s_content, new_root->user_data);
+    *root = (pm_entry_t){ .page = new_root, .obj = obj, .state = ST_ACTIVE };
 
     s_cur_tab = tab;
-    tab_set_selected(tab);
-
-    ESP_LOGI(TAG, "[NAV] TAB%d %s -> %s", tab,
-             from->page ? from->page->name : "-", new_root->name);
-
-    s_nav.from = from;
-    s_nav.to = to;
-    s_nav.from_slot = from;   /* 完成后新根落回槽 0 */
-    pm_trans_ctx_t tc = {
-        .from = from->obj,
-        .to = to->obj,
-        .dir = dir,
-        /* A full-page blend blocks input noticeably on the F101 LCD path. */
-        .type = PM_TRANS_NONE,
-        .on_done = swap_done,
-    };
-    if (!pm_trans_run(&tc)) {
-        swap_done(NULL);
-    }
+    call_enter(root);
+    call_resume(root);
+    ESP_LOGI(TAG, "[NAV] TAB%d %s -> %s", tab, old_name, new_root->name);
 }
 
 void pm_switch_tab(int tab)
@@ -1007,14 +986,13 @@ static void switch_tab_impl(int tab)
         return;
     }
 
-    /* 清二级栈（立即处置） */
+    int previous_tab = s_cur_tab;
+    lv_display_t *display = lv_obj_get_display(s_content);
+    lv_display_enable_invalidation(display, false);
+    bambu_scroll_begin_tab_switch();
+    if (s_top > 0) call_pause(top_entry());
     while (s_top > 0) {
-        pm_entry_t *e = &s_stack[s_top];
-        if ((pm_cache_policy_t)e->page->cache == PM_CACHE_KEEP_ALIVE) {
-            entry_to_cache(e);
-        } else {
-            entry_destroy(e);
-        }
+        entry_retire(&s_stack[s_top]);
         s_top--;
     }
 
@@ -1024,7 +1002,18 @@ static void switch_tab_impl(int tab)
         s_stack[0] = (pm_entry_t){ 0 };
         s_stack[0].page = cur_root_page();
     }
+    uint32_t switch_start = lv_tick_get();
     tab_switch_root(tab);
+    ksdiy_bambu_profile_tab((unsigned)tab);
+    uint32_t switch_ms = lv_tick_elaps(switch_start);
+    if (switch_ms >= 20) ESP_LOGI(TAG, "tab %d setup %lums", tab, (unsigned long)switch_ms);
+    lv_display_enable_invalidation(display, true);
+    bambu_scroll_end_tab_switch(display);
+    tab_set_selected(previous_tab, false);
+    tab_set_selected(tab, true);
+    lv_obj_invalidate(s_content);
+    lv_timer_t *refresh = lv_display_get_refr_timer(display);
+    if (refresh) lv_timer_ready(refresh);
 }
 
 void pm_reload(void)
@@ -1051,7 +1040,7 @@ static void reload_impl(void)
     if (s_cfg && s_cfg->tabs) {
         for (size_t i = 0; i < s_cfg->n_tabs; i++) {
             if (s_tab_labels[i]) {
-                lv_label_set_text(s_tab_labels[i], tr(s_cfg->tabs[i].name));
+                lv_label_set_text(s_tab_labels[i], tab_label_text(i));
             }
         }
     }
@@ -1088,7 +1077,7 @@ static void retranslate_impl(void)
     if (s_cfg->tabs) {
         for (size_t i = 0; i < s_cfg->n_tabs; i++) {
             if (s_tab_labels[i]) {
-                lv_label_set_text(s_tab_labels[i], tr(s_cfg->tabs[i].name));
+                lv_label_set_text(s_tab_labels[i], tab_label_text(i));
             }
         }
     }
@@ -1178,6 +1167,17 @@ static void on_tab_click(lv_event_t *e)
     pm_switch_tab(tab);
 }
 
+/* The 72px landscape rail fits two CJK characters per line; use short names there. */
+static const char *tab_label_text(size_t i)
+{
+    const char *name = s_cfg->tabs[i].name;
+    if (ui_screen_is_landscape()) {
+        if (!strcmp(name, "设备存储")) name = "存储";
+        else if (!strcmp(name, "打印记录")) name = "记录";
+    }
+    return tr(name);
+}
+
 static lv_obj_t *create_tab_bar(lv_obj_t *parent)
 {
     lv_obj_t *bar = lv_obj_create(parent);
@@ -1188,7 +1188,9 @@ static lv_obj_t *create_tab_bar(lv_obj_t *parent)
     lv_obj_set_style_radius(bar, 0, 0);
     lv_obj_set_style_pad_top(bar, 2, 0);
     lv_obj_set_style_pad_bottom(bar, 6, 0);
-    lv_obj_set_style_pad_hor(bar, 0, 0);
+    lv_obj_set_style_pad_hor(bar, rail ? 2 : 5, 0);   /* rail: room for "Filament" on one line */
+    lv_obj_set_style_pad_column(bar, 3, 0);
+    lv_obj_set_style_pad_row(bar, 3, 0);
     lv_obj_set_style_border_width(bar, 1, 0);
     lv_obj_set_style_border_color(bar, UI_COLOR_BORDER, 0);
     lv_obj_set_style_border_side(bar, rail ? LV_BORDER_SIDE_RIGHT : LV_BORDER_SIDE_TOP, 0);
@@ -1203,10 +1205,15 @@ static lv_obj_t *create_tab_bar(lv_obj_t *parent)
         lv_obj_t *btn = lv_obj_create(bar);
         lv_obj_set_size(btn, rail ? LV_PCT(100) : 0, rail ? 0 : LV_PCT(100));
         lv_obj_set_flex_grow(btn, 1);
-        lv_obj_set_style_bg_opa(btn, 0, 0);
+        lv_obj_set_style_bg_color(btn, lv_color_mix(UI_COLOR_ACCENT, UI_COLOR_BG_BAR, 28), 0);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(btn, 0, 0);
-        lv_obj_set_style_radius(btn, 10, 0);
-        lv_obj_set_style_pad_top(btn, 0, 0);
+        lv_obj_set_style_shadow_width(btn, 0, 0);
+        lv_obj_set_style_radius(btn, 12, 0);
+        lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, LV_STATE_PRESSED);
+        lv_obj_set_style_bg_color(btn, lv_color_mix(UI_COLOR_ACCENT, UI_COLOR_BG_BAR, 44),
+                                  LV_STATE_PRESSED);
+        lv_obj_set_style_pad_top(btn, 4, 0);
         lv_obj_set_style_pad_bottom(btn, 2, 0);
         lv_obj_set_style_pad_hor(btn, 0, 0);
         lv_obj_set_flex_flow(btn, LV_FLEX_FLOW_COLUMN);
@@ -1217,16 +1224,14 @@ static lv_obj_t *create_tab_bar(lv_obj_t *parent)
         lv_obj_add_event_cb(btn, on_tab_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
 
         lv_obj_t *ind = lv_obj_create(btn);
-        lv_obj_set_size(ind, rail ? 3 : 28, rail ? 20 : 3);
-        if (rail) {
-            lv_obj_add_flag(ind, LV_OBJ_FLAG_FLOATING);
-            lv_obj_align(ind, LV_ALIGN_LEFT_MID, 2, 0);
-        }
+        lv_obj_set_size(ind, rail ? 3 : 16, rail ? 18 : 3);
+        lv_obj_add_flag(ind, LV_OBJ_FLAG_FLOATING);
+        lv_obj_align(ind, rail ? LV_ALIGN_LEFT_MID : LV_ALIGN_TOP_MID, rail ? 2 : 0, 0);
         lv_obj_set_style_radius(ind, 2, 0);
         lv_obj_set_style_bg_color(ind, UI_COLOR_ACCENT, 0);
         lv_obj_set_style_bg_opa(ind, LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(ind, 0, 0);
-        lv_obj_clear_flag(ind, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_clear_flag(ind, LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_CLICKABLE);
 
         lv_obj_t *icon = lv_label_create(btn);
         lv_label_set_text(icon, s_cfg->tabs[i].icon);
@@ -1234,7 +1239,7 @@ static lv_obj_t *create_tab_bar(lv_obj_t *parent)
         lv_obj_set_style_text_color(icon, UI_COLOR_TEXT_SEC, 0);
 
         lv_obj_t *label = lv_label_create(btn);
-        lv_label_set_text(label, tr(s_cfg->tabs[i].name));
+        lv_label_set_text(label, tab_label_text(i));
         lv_obj_set_style_text_font(label, tab_caption_font, 0);
         lv_obj_set_style_text_color(label, UI_COLOR_TEXT_SEC, 0);
         lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);

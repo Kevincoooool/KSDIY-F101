@@ -82,13 +82,22 @@ static void begin_connect(const char *ssid, const char *pass)
     WifiScanView_ClosePwdDialog(&s_scan.view);
     WifiScanView_CloseFailDialog(&s_scan.view);
 
-    strlcpy(s_scan.selected_ssid, ssid, sizeof(s_scan.selected_ssid));
-    strlcpy(s_scan.last_pass, pass ? pass : "", sizeof(s_scan.last_pass));
+    if (ssid != s_scan.selected_ssid)
+        strlcpy(s_scan.selected_ssid, ssid, sizeof(s_scan.selected_ssid));
+    if (pass != s_scan.last_pass)
+        strlcpy(s_scan.last_pass, pass ? pass : "", sizeof(s_scan.last_pass));
+
+    esp_err_t rc = WifiScanModel_Connect(s_scan.selected_ssid, s_scan.last_pass);
+    if (rc != ESP_OK) {
+        WifiScanView_SetStatus(&s_scan.view, tr(HAL_WiFi_ReasonText(rc)));
+        WifiScanView_ShowFailDialog(&s_scan.view, s_scan.selected_ssid,
+                                    tr(HAL_WiFi_ReasonText(rc)), rc,
+                                    on_fail_retry, on_fail_reinput);
+        return;
+    }
     s_scan.connecting = true;
     s_scan.dots = 0;
 
-    WifiScanModel_Connect(ssid, pass);
-    settings_wifi_fill_fields(ssid, pass ? pass : "");
 
     snprintf(s_scan.conn_text, sizeof(s_scan.conn_text), tr("正在连接 %s"), ssid);
     WifiScanView_SetStatus(&s_scan.view, s_scan.conn_text);
@@ -117,6 +126,7 @@ static bool wifi_evt_cb(uint8_t id, int16_t arg, void *user_data)
     }
 
     if (id == WIFI_EVT_CONNECTED) {
+        settings_wifi_fill_fields(s_scan.selected_ssid, s_scan.last_pass);
         s_scan.connecting = false;
         dots_stop();
         WifiScanView_SetStatus(&s_scan.view, tr("WiFi 已连接"));
@@ -132,7 +142,7 @@ static bool wifi_evt_cb(uint8_t id, int16_t arg, void *user_data)
         dots_stop();
         WifiScanView_SetStatus(&s_scan.view, tr("连接失败，请重试"));
         WifiScanView_ShowFailDialog(&s_scan.view, s_scan.selected_ssid,
-                                    HAL_WiFi_ReasonText(arg), arg,
+                                    tr(HAL_WiFi_ReasonText(arg)), arg,
                                     on_fail_retry, on_fail_reinput);
         return true;
     }
@@ -199,22 +209,94 @@ static void on_ap_click(lv_event_t *e)
 
 /* ── 扫描 ── */
 
-static void on_scan_done(uint16_t count, esp_err_t err, void *ctx);
+/* The worker publishes only a completion flag after the model has copied
+ * the APs. Never depend on a free ui_post slot or a page pointer. */
+static unsigned scan_ready;
+static esp_err_t scan_error;
+static lv_timer_t *scan_timer;
+static uint32_t scan_since;
+static bool submitted;
+static unsigned attempts;
+
+static void on_scan_done(uint16_t count, esp_err_t err, void *ctx)
+{
+    (void)count;
+    (void)ctx;
+    scan_error = err;
+    __atomic_store_n(&scan_ready, 1, __ATOMIC_RELEASE);
+}
+
+static void stop_scan_timer(void)
+{
+    if (scan_timer) lv_timer_del(scan_timer);
+    scan_timer = NULL;
+}
+
+static void scan_failed(void)
+{
+    stop_scan_timer();
+    WifiScanView_SetStatus(&s_scan.view, tr("扫描失败，请稍后重试"));
+    ESP_LOGW(TAG, "scan did not complete");
+}
+
+static void poll_scan(lv_timer_t *timer)
+{
+    (void)timer;
+    if (!s_scan.alive || s_scan.connecting) {
+        stop_scan_timer();
+        return;
+    }
+    if (submitted && __atomic_load_n(&scan_ready, __ATOMIC_ACQUIRE)) {
+        uint16_t count = WifiScanModel_GetApCount();
+        if ((scan_error != ESP_OK || !count) && attempts < 2) {
+            submitted = false;
+            return;
+        }
+        if (scan_error != ESP_OK) {
+            scan_failed();
+            return;
+        }
+        stop_scan_timer();
+        char buf[48];
+        snprintf(buf, sizeof(buf), tr("发现 %u 个热点"), (unsigned)count);
+        WifiScanView_SetStatus(&s_scan.view, buf);
+        WifiScanView_ShowApList(&s_scan.view, WifiScanModel_GetApList(), count,
+                                s_scan.selected_ssid, on_ap_click);
+        bool sorted = true;
+        for (unsigned i = 1; i < count; ++i)
+            if (WifiScanModel_GetAp(i-1)->rssi < WifiScanModel_GetAp(i)->rssi) sorted = false;
+        ESP_LOGI(TAG, "scan complete sorted=%u first=%d last=%d aps=%u rows=%u",
+                 (unsigned)sorted, count ? (int)WifiScanModel_GetAp(0)->rssi : 0,
+                 count ? (int)WifiScanModel_GetAp(count-1)->rssi : 0, (unsigned)count,
+                 (unsigned)lv_obj_get_child_count(s_scan.view.ap_list));
+        return;
+    }
+    if (lv_tick_elaps(scan_since) >= 15000) {
+        scan_failed();
+        return;
+    }
+    /* An unrelated scan or a previous page may still own the radio. */
+    if (submitted || WifiScanModel_IsScanning()) return;
+    __atomic_store_n(&scan_ready, 0, __ATOMIC_RELEASE);
+    esp_err_t rc = WifiScanModel_StartScan(on_scan_done, NULL);
+    if (rc == ESP_OK) {
+        submitted = true;
+        ++attempts;
+    } else if (rc != ESP_ERR_INVALID_STATE) {
+        scan_failed();
+    }
+}
 
 static void start_scan(void)
 {
-    if (WifiScanModel_IsScanning()) {
-        WifiScanView_SetStatus(&s_scan.view, tr("正在扫描..."));
-        return;
-    }
+    if (scan_timer) return;
     WifiScanView_SetStatus(&s_scan.view, tr("正在扫描..."));
     WifiScanView_ShowScanning(&s_scan.view);
-
-    esp_err_t ret = WifiScanModel_StartScan(on_scan_done, NULL);
-    if (ret != ESP_OK) {
-        WifiScanView_SetStatus(&s_scan.view, tr("无法启动扫描"));
-        ui_toast(tr("扫描忙或未就绪"), UI_TOAST_ERROR);
-    }
+    scan_since = lv_tick_get();
+    submitted = false;
+    attempts = 0;
+    scan_timer = lv_timer_create(poll_scan, 120, NULL);
+    if (!scan_timer) scan_failed();
 }
 
 static void on_refresh(lv_event_t *e)
@@ -228,52 +310,13 @@ static void on_refresh(lv_event_t *e)
     start_scan();
 }
 
-/* 扫描结果（WiFi 任务上下文）→ ui_dispatch 编组到 LVGL 任务刷新。
- * 单槽回执（同屏只有一次扫描在途）+ destroy 时 ui_post_cancel，
- * 页面销毁后回调不再执行 —— 替代旧手写 lock(5000)+alive 守卫。 */
-static struct {
-    uint16_t count;
-    esp_err_t err;
-    bool posted;
-} s_scan_rst;
-
-static void scan_done_ui(void *arg)
-{
-    (void)arg;
-    s_scan_rst.posted = false;
-    if (!s_scan.alive || s_scan.connecting) {
-        return;
-    }
-    if (s_scan_rst.err != ESP_OK) {
-        WifiScanView_SetStatus(&s_scan.view, tr("扫描失败，请稍后重试"));
-        ui_toast(tr("扫描失败，请稍后重试"), UI_TOAST_ERROR);
-        ESP_LOGW(TAG, "scan UI err: %s", esp_err_to_name(s_scan_rst.err));
-    } else {
-        char buf[32];
-        snprintf(buf, sizeof(buf), tr("发现 %u 个热点"), (unsigned)s_scan_rst.count);
-        WifiScanView_SetStatus(&s_scan.view, buf);
-        WifiScanView_ShowApList(&s_scan.view, WifiScanModel_GetApList(),
-                                WifiScanModel_GetApCount(), s_scan.selected_ssid,
-                                on_ap_click);
-    }
-}
-
-static void on_scan_done(uint16_t count, esp_err_t err, void *ctx)
-{
-    (void)ctx;
-    s_scan_rst.count = count;
-    s_scan_rst.err = err;
-    s_scan_rst.posted = true;
-    ui_post(scan_done_ui, NULL);
-}
-
 /* ── 页面生命周期 ── */
 
 static lv_obj_t *wifi_scan_page_create(lv_obj_t *parent, void *user_data)
 {
     (void)user_data;
     memset(&s_scan, 0, sizeof(s_scan));
-    memset(&s_scan_rst, 0, sizeof(s_scan_rst));
+
     s_scan.alive = true;
 
     WifiScanView_Create(&s_scan.view, parent, on_refresh, pm_back_cb);
@@ -287,11 +330,7 @@ static void wifi_scan_page_destroy(void *user_data)
 {
     (void)user_data;
     s_scan.alive = false;
-    /* 在途扫描结果作废：销毁后回调不再执行（单槽回执一并撤） */
-    if (s_scan_rst.posted) {
-        ui_post_cancel(scan_done_ui, NULL);
-        s_scan_rst.posted = false;
-    }
+    stop_scan_timer();
     ui_events_unsubscribe(wifi_evt_cb);
     dots_stop();
     if (s_scan.pop_timer) {
@@ -336,3 +375,16 @@ const page_t page_wifi_scan = {
     .on_resume = wifi_scan_on_resume,
     .user_data = NULL,
 };
+
+/* Console diagnostics exercise the normal page and refresh handler on LVGL. */
+void wifi_scan_page_test(void *arg)
+{
+    lv_display_trigger_activity(NULL);
+    if ((intptr_t)arg == 1) {
+        if (pm_page_is_top(&page_wifi_scan)) pm_back();
+    } else if (pm_page_is_top(&page_wifi_scan)) {
+        on_refresh(NULL);
+    } else if (!s_scan.alive) {
+        wifi_scan_page_open();
+    }
+}
