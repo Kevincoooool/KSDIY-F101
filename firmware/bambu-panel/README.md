@@ -20,3 +20,7 @@
 3. AB1 构建由 SDK 设置 `F101_AB1=1` 并定义 `KSDIY_APP_SWITCH`。需配套使用 AB1 的引导和分区打包流程。首次从其他布局切到 AB1 前请备份数据并全盘擦除。
 
 机型图片 `Pages/Home/bambu_photo_{png,x2d,n_series}.h`、位图字体 `Pages/Settings/bambu_settings_font_20.c` 和共享字体、提示音需从配套 SDK 获取。此源码快照不含这些资源，不能单独编译。历史 IMG 保留各自的版本。
+
+## R5 相机实验固件
+
+[4.3 英寸 V2 AB1 的 R5 镜像、SDK 补丁与实测范围](r5/README.md)单独维护。补丁基于 2026-12-10 的 SDK，不能直接应用到上面的 0.4.21 源码快照。
