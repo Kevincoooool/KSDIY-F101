@@ -4,7 +4,7 @@
 
 KSDIY F101S3 是一块面向嵌入式界面与无线应用开发的触摸屏板。4.3 英寸 V2 是本仓库的硬件与教学基线，搭配鱼鹰光电 4.3 英寸 in-cell MIPI 触摸屏。从画板等离线应用开始，可以逐步练习 LVGL 界面、Wi‑Fi 联网、H.264 硬件解码和实时预览。
 
-[资料中心](https://ksdiy.top/f101/) · [F101 Studio 下载](https://ksdiy.top/f101/studio/) · [USB 驱动图解](https://ksdiy.top/f101/studio/drivers/) · [固件库](https://ksdiy.top/f101/releases/) · [故障排查](https://ksdiy.top/f101/guides/)
+**[淘宝购买 F101S3 开发板](https://item.taobao.com/item.htm?abbucket=0&id=850935502337)** · [资料中心](https://ksdiy.top/f101/) · [F101 Studio 下载](https://ksdiy.top/f101/studio/) · [USB 驱动图解](https://ksdiy.top/f101/studio/drivers/) · [固件库](https://ksdiy.top/f101/releases/) · [故障排查](https://ksdiy.top/f101/guides/)
 
 第一次使用可先看[烧录教程](https://ksdiy.top/f101/docs/f101s3-quick-start.html)。在[应用图鉴](https://ksdiy.top/f101/apps/)中可按用途选择[拓竹无线屏](https://ksdiy.top/f101/apps/bambu/)、[米家中控屏](https://ksdiy.top/f101/apps/mijia/)或 [Action 6 无线监看](https://ksdiy.top/f101/apps/dji/)。下载前请核对硬件版本、分区布局和实测状态，先备份板载数据。
 

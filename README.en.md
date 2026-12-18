@@ -4,7 +4,7 @@
 
 KSDIY F101S3 is a touchscreen development board for embedded interfaces and wireless applications. The 4.3-inch V2 board is the hardware and tutorial reference for this repository and uses a 4.3-inch OSPTEK in-cell MIPI touchscreen. Start with an offline app such as the drawing board, then explore LVGL interfaces, Wi‑Fi networking, hardware H.264 decoding, and live video preview.
 
-[Watch the project introduction on Bilibili](https://www.bilibili.com/video/BV1AxyfziEbE)
+**[Buy the F101S3 board on Taobao](https://item.taobao.com/item.htm?abbucket=0&id=850935502337)** · [Watch the project introduction on Bilibili](https://www.bilibili.com/video/BV1AxyfziEbE)
 
 ![KSDIY F101S3 development board and example applications](hardware/4.3-inch-v2/preview.png)
 
