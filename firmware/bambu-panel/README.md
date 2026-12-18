@@ -7,6 +7,20 @@
 | 屏上切换应用（AB1） | 0.4.26 | [bootA 和 bootB 各 7 MiB](config/sys_partition_bambu_ab1_nor.fex) |
 | 普通版 | 0.4.18 | [单应用 NOR](config/sys_partition_bambu_nor.fex) |
 
+## H3C 局域网预览（源码测试版）
+
+主副摄切换时沿用 RTSP 会话，在新镜头的首个有效 IDR 到达后按 SPS 重建解码器。流停顿时先在原会话尝试一次 PLAY，失败后走重连。副摄使用 1632×1224 画面，解码缓冲按 1248 行预留，并在末尾检查 64 字节保护区。
+
+构建时请使用拓竹屏专用的 F101S3 SDK v1.2 副本。先将 `PATCH` 设为本目录下 [h3c_cedar.patch](config/h3c_cedar.patch) 的绝对路径，在包含 `lichee/` 的 SDK 根目录执行以下命令。
+
+```sh
+git apply --check "$PATCH" && git apply "$PATCH"
+```
+
+补丁包含本版所需的 Cedar 缓冲区修改，请从未改动的 libcedarc 开始，避免与历史 R5、R7 补丁叠加。配套使用本目录的应用源码并重新编译 libcedarc。下方已发布镜像不含此改动。
+
+在本目录运行 `python3 tools/test_bambu_r9.py` 检查镜头切换、读取超时和缓冲区边界。真机复测时请分别连续播放主副摄至少 10 分钟，检查画面持续更新、右侧界面和触摸响应，再来回切换镜头。
+
 ## AB1 0.4.26
 
 整合 [R9 PR #3](https://github.com/Kevincoooool/KSDIY-F101/pull/3) 的预览和封面改进，保留八应用切换、OTA、多镜头与多喷嘴。原始 R9 镜像供复现实验，当前版本请使用下方正式固件库。

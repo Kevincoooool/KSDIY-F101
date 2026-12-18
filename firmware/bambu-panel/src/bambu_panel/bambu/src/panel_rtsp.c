@@ -14,7 +14,7 @@ typedef struct {
     const char *failure;
     uint8_t input[2048], pkt[16384], sps[512], pps[512], *au;
     size_t pos, end, ns, np, len;
-    unsigned seq, next, pt, fu;
+    unsigned seq, next, pt, fu, packets, gaps, overflow, idrs, maxpkt;
     uint32_t stamp, last_frame;
     bool synced, damaged, idr, slice, have_seq;
     char uri[256], track[256], base[256], session[128], realm[128], nonce[256];
@@ -27,6 +27,7 @@ static int take(client *c,void *dst,size_t n)
     while(n){
         if(c->pos==c->end){
             int r=c->io->read(c->io->conn,c->input,sizeof c->input);
+            if(r==PANEL_IDLE && c->io->allow_probe)return PANEL_IDLE;
             if(r<=0){c->failure="read";c->last_io=r;return -1;}
             c->pos=0;c->end=r;
         }
@@ -191,7 +192,7 @@ static bool sdp(client *c)
 
 static bool append(client *c,const uint8_t *p,size_t n,bool prefix)
 {
-    if(n+(prefix?4:0)>AU_MAX-c->len)return false;
+    if(n+(prefix?4:0)>AU_MAX-c->len){c->overflow++;return false;}
     if(prefix){memcpy(c->au+c->len,"\0\0\0\1",4);c->len+=4;}
     memcpy(c->au+c->len,p,n);c->len+=n;
     return true;
@@ -211,6 +212,7 @@ static bool nal(client *c,uint8_t *p,size_t n)
     if(!c->playing || (type!=5 && type!=1))return true;
     if(c->io->keyframes_only && type==1)return true;
     if(type==5 && !c->idr){
+        c->idrs++;
         if(!c->ns || !c->np || !append(c,c->sps,c->ns,true) ||
            !append(c,c->pps,c->np,true))return false;
         c->idr=true;
@@ -255,6 +257,7 @@ static bool payload(client *c,uint8_t *p,size_t n)
 static int rtp(client *c,uint8_t *p,size_t n)
 {
     if(n<12 || (p[0]>>6)!=2 || (p[1]&127)!=c->pt)return 0;
+    c->packets++;
     unsigned seq=p[2]*256+p[3];
     uint32_t stamp;
     memcpy(&stamp,p+4,4);
@@ -263,7 +266,7 @@ static int rtp(client *c,uint8_t *p,size_t n)
         c->stamp=stamp;c->len=c->fu=0;
         c->damaged=c->idr=c->slice=false;
     }
-    if(c->have_seq && seq!=c->next)c->damaged=true;
+    if(c->have_seq && seq!=c->next){c->gaps++;c->damaged=true;}
     c->have_seq=true;c->next=(seq+1)&65535;
     size_t off=12+4*(p[0]&15);
     if(p[0]&32){
@@ -337,27 +340,66 @@ static int run(client *c,const char *ip,const char *code)
     const char *aggregate=*c->base?c->base:c->uri;
     status=play(c,aggregate,"Range: npt=0.000-\r\n");
     if(status==457 || status==400 || status==551)status=play(c,aggregate,"");
-    if(status==459)status=play(c,c->track,"");
+    if(status==459){
+        aggregate=c->track;
+        status=play(c,aggregate,"");
+    }
     if(status==401 || status==403)return status;
     if(status!=200)return -4;
     c->playing=true;
     c->have_seq=false;
     uint32_t last=c->io->millis();
     c->last_frame=last;
+    bool outstanding=false, probing=false;
+    uint32_t probe_frame=0;
     for(;;){
         uint8_t hdr[4];
-        if(take(c,hdr,1))return -5;
+        /* Never interrupt a partial header, RTP payload or RTSP response. */
+        c->io->allow_probe=!outstanding && !c->io->probe_ok;
+        int head=take(c,hdr,1);
+        c->io->allow_probe=false;
+        if(head==PANEL_IDLE){
+            /* A live RTSP control connection can stop delivering video.
+               Resume once per stall without resetting TLS or seeking. */
+            if(request(c,"PLAY",aggregate,""))return -6;
+            last=c->io->millis();
+            probe_frame=c->last_frame;
+            probing=outstanding=true;
+            continue;
+        }
+        if(head)return -5;
         if(*hdr!='$'){
-            if(reply(c,*hdr)!=200)return -6;
+            status=reply(c,*hdr);
+            if(status==401 || status==403)return status;
+            if(status!=200)return -6;
+            if(probing && probe_frame==c->last_frame){
+                /* A new PLAY can restart RTP numbering. Discard any partial
+                   access unit from before the pause and wait for the IDR. */
+                c->have_seq=c->synced=c->damaged=c->idr=c->slice=false;
+                c->len=c->fu=0;
+                c->io->probe_ok=true;
+                c->io->probe_ack=c->io->millis();
+                printf("[live] PLAY ok rtt=%u age=%u\n",
+                    (unsigned)(c->io->millis()-last),(unsigned)(last-probe_frame));
+            }
+            probing=outstanding=false;
             continue;
         }
         if(take(c,hdr+1,3))return -5;
         size_t n=hdr[2]*256+hdr[3];
+        if(n>c->maxpkt)c->maxpkt=n;
         if(n>sizeof c->pkt || take(c,c->pkt,n))return -5;
+        uint32_t previous=c->last_frame;
         if(!hdr[1] && rtp(c,c->pkt,n))return -7;
+        if(previous!=c->last_frame){
+            if(c->io->probe_ok)printf("[live] resumed gap=%u\n",(unsigned)(c->last_frame-previous));
+            c->io->probe_ok=false;
+        }
         uint32_t now=c->io->millis();
         if(now-c->last_frame>15000)return -9;
-        if(now-last>=7000){
+        if(outstanding && now-last>=7000)return -6;
+        if(!outstanding && now-last>=7000){
+            outstanding=true;
             if(request(c,"OPTIONS",c->uri,""))return -6;
             last=now;
         }
@@ -371,6 +413,8 @@ int panel_stream(panel_io *io,const char *ip,const char *code)
     c->io=io;
     c->au=io->staging ? io->staging : malloc(AU_MAX);
     int result=c->au?run(c,ip,code):-8;
+    if(c->playing)printf("[stream] rc=%d io=%d packets=%u gaps=%u idrs=%u overflow=%u maxpkt=%u partial=%u idle=%u\n",
+        result,c->last_io,c->packets,c->gaps,c->idrs,c->overflow,c->maxpkt,(unsigned)c->len,(unsigned)(io->millis()-c->last_frame));
     if (!io->staging) free(c->au);
     free(c);
     return result;

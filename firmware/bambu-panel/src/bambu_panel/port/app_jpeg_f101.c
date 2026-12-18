@@ -549,3 +549,9 @@ esp_err_t app_jpeg_dec_process(const uint8_t *input,size_t len,uint8_t **out)
     return app_jpeg_dec_process_to(input,len,d?lv_display_get_horizontal_resolution(d):800,
                                     d?lv_display_get_vertical_resolution(d):480,out,&w,&h);
 }
+
+int bb_pool_contains(void *p)
+{
+    return (uintptr_t)p-(uintptr_t)s_camera_workspace<VIDEO_RESERVE ||
+           (uintptr_t)p-(uintptr_t)bb_font_scratch()<1433600;
+}

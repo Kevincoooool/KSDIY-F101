@@ -21,20 +21,23 @@ with tempfile.TemporaryDirectory() as tmp:
     (d/'frames.inc').write_text(extract(b/'bambuddy.c','bool bambuddy_camera_take(')+
         extract(b/'worker.inc','static bool stream_current_locked(')+extract(b/'worker.inc','static void stream_publish('))
     run('frames',(fixtures/'frames.c').read_text())
-    recv=(fixtures/'receive.c').read_text()
-    recv=recv.replace('unsigned frames; uint32_t last; unsigned *tls;', 'unsigned published; int64_t last;')
-    recv=recv.replace('#include "receive.inc"', '''
-typedef struct { unsigned *tls; video *video; } r9_stream_t;
-typedef video bb_video_t;
-#define r8_clock millis
-''' + extract(app/'port/bambu_h264.c','static int r8_rx('))
-    recv=recv.replace('video v = {.tls = &timeout};','video v = {0}; r9_stream_t ctx={&timeout,&v};')
-    recv=recv.replace('receive(&v,','r8_rx(&ctx,').replace('v.frames','v.published')
-    recv=recv.replace('v.last = now;', 'v.last = now*1000LL;').replace('v.last = UINT32_MAX - 9;', 'v.last = (UINT32_MAX-9)*1000LL;')
-    run('receive',recv)
+    h3c=base/'tools/h3c'
+    video=app/'port/bambu_h264.c'
+    adapter=app/'port/cedar_r9.inc'
+    vs=video.read_text()
+    pool=adapter.read_text()
+    (d/'receive.inc').write_text(extract(video,'static int r8_rx('))
+    (d/'tile.inc').write_text(pool[pool.index('static void *tile;'):pool.index('static void *pool_alloc')]+
+        extract(adapter,'void *panel_tile_buffer(')+extract(adapter,'static void pool_detach('))
+    (d/'decoder.inc').write_text(extract(video,'static void close_decoder(')+
+        vs[vs.index('static bool h3c_secondary'):vs.index('    info.eCodecFormat')])
+    (d/'input.inc').write_text(vs[vs.index('    if ((!v->dec'):vs.index('    char *buf=NULL')])
+    for test in ('receive','tile','switch'):
+        run(test,(h3c/(test+'.c')).read_text())
     a=(app/'port/app_jpeg_f101.c').read_text()
     alloc=a[a.index('static void *snapshot_get('):a.index('unsigned bb_reserved_video_bytes(')]
     run('reserve', '''#include <stdint.h>
+#include <string.h>
 #include <stdbool.h>
 #include <assert.h>
 #include <stdio.h>
@@ -45,8 +48,8 @@ static unsigned char s_camera_workspace[VIDEO_RESERVE] __attribute__((aligned(40
 static unsigned char bank[1717684] __attribute__((aligned(4096)));
 static void *bb_font_scratch(void){return bank;}
 ''' + alloc + '''
-int main(void){
-    unsigned sizes[]={260*1024,0x20800,49152,3133440,522240,522240,522240};
+static void layout(unsigned tile){
+    unsigned sizes[]={260*1024,0x20800,49152,tile+64,522240,522240,522240};
     for(unsigned i=0;i<sizeof(sizes)/sizeof(*sizes);i++){
         uintptr_t cur=(uintptr_t)snapshot_get(sizes[i]);
         assert(cur && cur%4096==0);
@@ -58,5 +61,11 @@ int main(void){
             assert(prev+blocks[j].bytes<=cur || cur+sizes[i]<=prev);
         }
     }
-    puts("PASS 1080p reserve, independent DMA slots, AU separation");
+}
+int main(void){
+    layout(3133440);
+    memset(blocks,0,sizeof blocks);
+    live_blocks=0;
+    layout(3081216);
+    puts("PASS 1080p and H3C reserve, independent DMA slots, AU separation");
 }''')

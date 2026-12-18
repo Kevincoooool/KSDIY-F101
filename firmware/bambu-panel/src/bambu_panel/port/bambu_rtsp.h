@@ -12,4 +12,5 @@ void bb_video_destroy(bb_video_t *);
 int bb_video_input(void *,const uint8_t *,size_t,bool);
 const char *bb_rtsp_run(esp_tls_t *,const char *,const char *,bb_publish_fn);
 
-const char *bb_r8_run(esp_tls_t *,const char *,const char *,bb_publish_fn);
+bool bb_r8_cancelled(void);
+const char *bb_r8_run(esp_tls_t *,const char *,const char *,bb_publish_fn,bool h3c);

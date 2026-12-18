@@ -68,6 +68,7 @@ static void on_switch_lens(lv_event_t *event)
     bambu_lan_config_t cfg={0};
     const char *serial=ui_bambu_media_cloud_serial();
     bool matched=ui_bambu_copy_media_config(serial,&cfg) && !strcmp(cfg.serial,s_job.lens_serial);
+    bool h3c=matched && cfg.model==BAMBU_MODEL_H3C;
     memset(&cfg,0,sizeof(cfg));
     bb_liveview_t cam={0};
     if(!matched || !bambu_service_liveview(s_job.lens_serial,&cam)){
@@ -80,6 +81,10 @@ static void on_switch_lens(lv_event_t *event)
     if(rc!=ESP_OK){
         ui_bambu_command_result(rc,"切换镜头");
         return;
+    }
+    if(h3c){
+        extern void bb_h3c_switch_started(void) __attribute__((weak));
+        if(bb_h3c_switch_started)bb_h3c_switch_started();
     }
     s_job.switching=true;
     s_job.requested_lens=target;
