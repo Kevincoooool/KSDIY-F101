@@ -4,10 +4,10 @@
 
 | 构建方式 | 应用版本 | 分区参考 |
 | --- | --- | --- |
-| 屏上切换应用（AB1） | 0.4.26 | [bootA 和 bootB 各 7 MiB](config/sys_partition_bambu_ab1_nor.fex) |
+| 屏上切换应用（AB1） | 0.4.27 | [bootA 和 bootB 各 7 MiB](config/sys_partition_bambu_ab1_nor.fex) |
 | 普通版 | 0.4.18 | [单应用 NOR](config/sys_partition_bambu_nor.fex) |
 
-## H3C 局域网预览（源码测试版）
+## AB1 0.4.27 · H3C 局域网预览（测试版）
 
 主副摄切换时沿用 RTSP 会话，在新镜头的首个有效 IDR 到达后按 SPS 重建解码器。流停顿时先在原会话尝试一次 PLAY，失败后走重连。副摄使用 1632×1224 画面，解码缓冲按 1248 行预留，并在末尾检查 64 字节保护区。
 

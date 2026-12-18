@@ -17,7 +17,7 @@ extern "C" {
 
 #define APP_NAME         "KSDIY Bambu Panel"
 #ifdef KSDIY_APP_SWITCH
-#define APP_VERSION_STR "0.4.26"
+#define APP_VERSION_STR "0.4.27"
 #else
 #define APP_VERSION_STR  "0.4.18"
 #endif
