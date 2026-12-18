@@ -1,0 +1,72 @@
+--- a/hal/source/spinor/core.c
++++ b/hal/source/spinor/core.c
+@@ -906,11 +906,29 @@
+ 	int ret;
+ 	char id[MAX_ID_LEN];
+ 
+-	ret = nor_read_id(id, MAX_ID_LEN);
+-	if (ret) {
++	/* Require two matching RDID samples for Winbond before enabling writes. */
++	if ((ret = nor_read_id(id, MAX_ID_LEN)) != 0)
+ 		goto err;
+-	}
+-
++	if ((unsigned char)id[0] == FACTORY_WINBOND) {
++		char sample[MAX_ID_LEN];
++		int attempt;
++
++		for (attempt = 0; attempt < 3; ++attempt) {
++			ret = nor_read_id(sample, MAX_ID_LEN);
++			if (ret)
++				goto err;
++			if (!memcmp(id, sample, MAX_ID_LEN))
++				break;
++			memcpy(id, sample, MAX_ID_LEN);
++		}
++		if (attempt == 3 || (unsigned char)id[0] != FACTORY_WINBOND) {
++			SPINOR_ERR("unstable Winbond JEDEC ID");
++			ret = -EIO;
++			goto err;
++		}
++		printf("Winbond JEDEC ID: %02x %02x %02x\n",
++		       (unsigned char)id[0], (unsigned char)id[1], (unsigned char)id[2]);
++	}
+ 	ret = match_nor(nor, id, MAX_ID_LEN);
+ 	if (ret)
+ 		goto err;
+--- a/hal/source/spinor/factory_winbond.c
++++ b/hal/source/spinor/factory_winbond.c
+@@ -35,6 +35,24 @@
+         .freq = -1,
+         OTP_INFO(256, 3, 0x1000, 0x1000)
+     },
++    /* JV DTR variant in standard SPI mode. Keep EF4018 for JV IQ/JQ. */
++    {
++        .model = "w25q128jv-dtr",
++        .id = {0xef, 0x70, 0x18},
++        .total_size = SZ_16M,
++        .flag = SUPPORT_GENERAL | SUPPORT_INDIVIDUAL_PROTECT,
++        .freq = -1,
++        OTP_INFO(256, 3, 0x1000, 0x1000)
++    },
++    /* EF6018 matches the 16 MiB FW/JW family. */
++    {
++        .model = "w25q128fw-jw",
++        .id = {0xef, 0x60, 0x18},
++        .total_size = SZ_16M,
++        .flag = SUPPORT_GENERAL,
++        .freq = -1,
++        OTP_INFO(256, 3, 0x1000, 0x1000)
++    },
+ };
+ 
+ int nor_winbond_read_uuid(struct nor_flash *nor, void *uuid)//w25q128jv 获取uuid
+@@ -225,7 +243,7 @@
+ static struct nor_factory nor_winbond = {
+     .factory = FACTORY_WINBOND,
+     .idt = idt_winbond,
+-    .idt_cnt = sizeof(idt_winbond),
++    .idt_cnt = sizeof(idt_winbond) / sizeof(idt_winbond[0]),
+ 
+     .init = nor_winbond_init,
+     .deinit = NULL,
