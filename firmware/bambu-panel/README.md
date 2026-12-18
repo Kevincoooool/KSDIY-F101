@@ -4,10 +4,19 @@
 
 | 构建方式 | 应用版本 | 分区参考 |
 | --- | --- | --- |
-| 屏上切换应用（AB1） | 0.4.25 | [bootA 和 bootB 各 7 MiB](config/sys_partition_bambu_ab1_nor.fex) |
+| 屏上切换应用（AB1） | 0.4.26 | [bootA 和 bootB 各 7 MiB](config/sys_partition_bambu_ab1_nor.fex) |
 | 普通版 | 0.4.18 | [单应用 NOR](config/sys_partition_bambu_nor.fex) |
 
-## AB1 0.4.25
+## AB1 0.4.26
+
+整合 [R9 PR #3](https://github.com/Kevincoooool/KSDIY-F101/pull/3) 的预览和封面改进，保留八应用切换、OTA、多镜头与多喷嘴。原始 R9 镜像供复现实验，当前版本请使用下方正式固件库。
+
+- X2D、H3C 直连预览首次出画后，如果 3 秒仍未发布新画面，即使控制包持续到达也会触发重连。复用现有内存池，优先为大尺寸视频保留连续的 512 KiB 运动向量缓冲空间。
+- 优化全屏比例、机型图、云端封面和压缩 3MF 盘图。同步配套 SDK 时，在项目目录核对并应用 [共享 HTTPS 接口补丁](config/mi_http_cover.patch)，需要 SDK 的 miniz 和 miniz_tinfl。
+- 本次集成版通过主机回归及镜像检查，未上板。PR 作者的实测对应历史实验版。322 连接重置（104）和 X2D 解码失败仍需实体打印机验证。
+- 已有 AB1 的屏上更新会写入备用槽。若备用槽预装了米家屏，更新会替换该槽，后续可从切换应用菜单重新下载米家屏。
+
+### 0.4.25 已有功能
 
 [正式固件与校验值](https://ksdiy.top/f101/releases/#bambu_panel) · [使用指南](https://ksdiy.top/f101/apps/bambu/)
 
@@ -38,9 +47,14 @@
 ```sh
 python3 tools/test_bambu_filament.py
 python3 tools/test_bambu_p2s.py
+python3 tools/test_bambu_r9.py
 ```
 
-两项测试分别覆盖耗材状态解析和相机控制命令。验证真实视频还需连接打印机及 F101。
+测试覆盖耗材状态解析、相机控制、断流计时、内存边界和帧交接。验证真实视频还需连接打印机及 F101。
+
+## R9 设备与相机预览实验固件
+
+[原始 R9 实验记录](r9/README.md)基于 0.4.21，限 4.3 英寸 V2 ST7102 既有 AB1 布局。复现实验时使用原始 PR 提交 `47b2e1f` 的源码和步骤。该实验镜像隐藏应用切换入口，不能用于当前版本的 OTA。
 
 ## R8 云控相机实验固件
 
@@ -48,4 +62,4 @@ python3 tools/test_bambu_p2s.py
 
 ## R5 相机实验固件
 
-[4.3 英寸 V2 AB1 的 R5 镜像、SDK 补丁与实测范围](r5/README.md)单独维护。补丁基于 2026-12-10 的 SDK，不能直接应用到当前的 0.4.25 源码快照。
+[4.3 英寸 V2 AB1 的 R5 镜像、SDK 补丁与实测范围](r5/README.md)单独维护。补丁基于 2026-12-10 的 SDK，不能直接应用到当前的 0.4.26 源码快照。

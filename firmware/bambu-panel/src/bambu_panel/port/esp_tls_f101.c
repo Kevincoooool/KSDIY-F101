@@ -197,7 +197,7 @@ int esp_tls_conn_new_sync(const char *host, int host_len, int port,
         size_t root_len = serial ? sizeof(printer_ca_pem) : mi_http_ca_pem_len;
         rc = mbedtls_x509_crt_parse(&t->ca, roots, root_len);
         if (rc < 0 || !t->ca.raw.p) goto fail;
-        if (serial && port == 322) {
+        if (serial && (port == 322 || port == 990 || (cfg && cfg->ftp_control))) {
             stage = "camera intermediates";
             rc = add_camera_intermediates(&t->ca);
             if (rc != 0) goto fail;

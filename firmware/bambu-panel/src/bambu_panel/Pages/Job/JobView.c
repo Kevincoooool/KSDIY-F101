@@ -91,12 +91,12 @@ void JobView_Create(JobView_t *v, lv_obj_t *parent,
 
         lv_obj_t *cam_col = lv_obj_create(main_row);
         lv_obj_remove_style_all(cam_col);
-        lv_obj_set_width(cam_col, LV_PCT(56));
+        lv_obj_set_width(cam_col, LV_PCT(60));
         lv_obj_set_height(cam_col, LV_PCT(100));
         lv_obj_clear_flag(cam_col, LV_OBJ_FLAG_SCROLLABLE);
-        v->cam_parent=cam_col;
         v->cam_panel=ui_bambu_cam_panel(cam_col, &v->img_cam, &v->lbl_cam_status,
                                                &v->lbl_camera_name);
+        lv_obj_set_style_pad_hor(v->cam_panel, 4, 0);
         lv_image_set_inner_align(v->img_cam,LV_IMAGE_ALIGN_CONTAIN);
         lv_obj_add_flag(v->img_cam,LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(v->img_cam,on_fullscreen,LV_EVENT_CLICKED,NULL);
@@ -174,7 +174,6 @@ void JobView_Create(JobView_t *v, lv_obj_t *parent,
     lv_obj_add_flag(content, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_flex_flow(content, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(content, UI_PAD_SM, 0);
-    v->cam_parent=content;
     v->cam_panel=ui_bambu_cam_panel(content, &v->img_cam, &v->lbl_cam_status,
                                            &v->lbl_camera_name);
     lv_obj_set_height(v->cam_panel, LV_SIZE_CONTENT);
@@ -228,25 +227,29 @@ void JobView_SetFullscreen(JobView_t *v,bool fullscreen)
     v->fullscreen=fullscreen;
     lv_obj_t *viewport = lv_obj_get_parent(v->img_cam);
     if(fullscreen){
+        /* Use the display area independently of the page shell's reserved space. */
+        lv_obj_t *overlay = lv_obj_create(lv_obj_get_screen(v->root));
+        lv_obj_remove_style_all(overlay);
+        lv_obj_remove_flag(overlay, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(overlay, LV_OBJ_FLAG_FLOATING);
+        lv_obj_set_size(overlay, ui_screen_w(), ui_screen_h());
+        lv_obj_align(overlay, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_set_flex_flow(overlay, LV_FLEX_FLOW_COLUMN);
         lv_obj_set_flex_grow(viewport, 1);
-        lv_obj_set_parent(v->cam_panel,v->root);
-        lv_obj_add_flag(v->cam_panel,LV_OBJ_FLAG_FLOATING);
-        lv_obj_set_size(v->cam_panel,LV_PCT(100),LV_PCT(100));
-        lv_obj_align(v->cam_panel,LV_ALIGN_CENTER,0,0);
-        lv_obj_move_foreground(v->cam_panel);
-        lv_obj_remove_flag(v->exit_fullscreen,LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_foreground(v->exit_fullscreen);
+        lv_obj_set_parent(viewport, overlay);
+        lv_obj_set_parent(v->exit_fullscreen, overlay);
+        lv_obj_align(v->exit_fullscreen, LV_ALIGN_TOP_RIGHT, -12, 8);
+        lv_obj_remove_flag(v->exit_fullscreen, LV_OBJ_FLAG_HIDDEN);
     }else{
-        lv_obj_set_parent(v->cam_panel,v->cam_parent);
-        lv_obj_remove_flag(v->cam_panel,LV_OBJ_FLAG_FLOATING);
-        lv_obj_set_pos(v->cam_panel,0,0);
-        bool landscape = ui_screen_is_landscape();
-        lv_obj_set_size(v->cam_panel, LV_PCT(100), landscape ? LV_PCT(100) : LV_SIZE_CONTENT);
-        if (!landscape) {
+        lv_obj_t *overlay = lv_obj_get_parent(viewport);
+        lv_obj_add_flag(v->exit_fullscreen, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_parent(v->exit_fullscreen, v->root);
+        lv_obj_set_parent(viewport, v->cam_panel);
+        lv_obj_delete(overlay);
+        if (!ui_screen_is_landscape()) {
             lv_obj_set_flex_grow(viewport, 0);
+            lv_obj_update_layout(viewport);
             fit_portrait_preview(viewport);
         }
-        lv_obj_add_flag(v->exit_fullscreen,LV_OBJ_FLAG_HIDDEN);
-        lv_obj_move_to_index(v->cam_panel, landscape ? 0 : 1);
     }
 }

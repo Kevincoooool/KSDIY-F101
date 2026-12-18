@@ -14,6 +14,8 @@
 extern "C" {
 #endif
 
+#define BAMBU_JOB_NAME_CAP 176
+
 typedef enum {
     BAMBU_PRINT_UNKNOWN = 0,
     BAMBU_PRINT_IDLE,
@@ -104,8 +106,8 @@ typedef struct {
     int remaining_minutes;
     int layer_current;
     int layer_total;
-    char task_name[96];
-    char gcode_file[96];  /* 当前任务 gcode_file 原文（/data/… 为 ramdisk 不可达，候选回退 subtask） */
+    char task_name[BAMBU_JOB_NAME_CAP];
+    char gcode_file[BAMBU_JOB_NAME_CAP];  /* 当前任务 gcode_file 原文（/data/… 为 ramdisk 不可达，候选回退 subtask） */
     int plate_idx;        /* 当前盘号：0 未知，否则 1..N（封面 = Metadata/plate_N.png） */
     int speed_level;       /* spd_lvl 1..4 */
     int speed_mag;         /* 百分比倍率 */

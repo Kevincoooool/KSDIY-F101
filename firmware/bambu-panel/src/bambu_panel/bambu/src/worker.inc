@@ -43,6 +43,25 @@ static void stream_publish(void *ctx,uint8_t **jpeg,size_t *capacity,size_t len)
     cam.failures = 0;
     cam_frame_at = now;
     unlocked();
+    /* Reuse a consumed buffer or discard a stale pending frame. Never wait
+     * with the lock held or reuse data belonging to a different session. */
+    while (!*jpeg) {
+        locked();
+        if (!stream_current_locked(job)) {
+            unlocked();
+            return;
+        }
+        if (!cam.len || xTaskGetTickCount()-now >= pdMS_TO_TICKS(250)) {
+            *jpeg = cam.jpeg;
+            *capacity = cam.capacity;
+            cam.jpeg = NULL;
+            cam.capacity = cam.len = 0;
+            unlocked();
+            break;
+        }
+        unlocked();
+        vTaskDelay(1);
+    }
     unsigned ms = (now-job->last)*portTICK_PERIOD_MS;
     job->last = now;
     job->frames++;

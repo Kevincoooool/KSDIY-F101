@@ -22,6 +22,7 @@ extern const page_t page_home;
 void home_ui_refresh(void);
 
 void home_open_fleet(void);
+void home_show_selected_cloud(void);
 void home_set_overview(bool overview);
 void home_prefer_lan(void);
 

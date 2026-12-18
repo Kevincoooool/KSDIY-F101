@@ -196,9 +196,28 @@ int bb_video_input(void *ctx,const uint8_t *au,size_t n,bool idr)
 }
 
 #include "panel_rtsp.h"
-static int r8_rx(void *t,void *p,size_t n){return esp_tls_conn_read(t,p,n);}
-static int r8_tx(void *t,const void *p,size_t n){return esp_tls_conn_write(t,p,n);}
 static uint32_t r8_clock(void){return esp_timer_get_time()/1000;}
+typedef struct {
+    esp_tls_t *tls;
+    bb_video_t *video;
+} r9_stream_t;
+static int r8_rx(void *t,void *p,size_t n)
+{
+    r9_stream_t *stream=t;
+    bb_video_t *v=stream->video;
+    if(v->published) {
+        /* RTCP and keepalives are not video. Count from the last published
+         * preview, including the time already spent in partial reads. */
+        uint32_t age=r8_clock()-(uint32_t)(v->last/1000);
+        if(age>=3000) return -1;
+        f101_tls_read_timeout(stream->tls,3000-age);
+    }
+    return esp_tls_conn_read(stream->tls,p,n);
+}
+static int r8_tx(void *t,const void *p,size_t n)
+{
+    return esp_tls_conn_write(((r9_stream_t *)t)->tls,p,n);
+}
 static bool r8_idr(void *v,uint8_t *au,size_t n){return bb_video_input(v,au,n,true)==0;}
 const char *bb_r8_run(esp_tls_t *tls,const char *ip,const char *code,bb_publish_fn publish)
 {
@@ -208,13 +227,31 @@ const char *bb_r8_run(esp_tls_t *tls,const char *ip,const char *code,bb_publish_
     extern void *bb_font_scratch(void);
     uint8_t *bank=bb_font_scratch();
     _Static_assert(AU_MAX<=284084, "RTSP staging overflow");
-    panel_io io={tls,r8_rx,r8_tx,r8_clock,v,r8_idr,true,bank?bank+1433600:NULL};
+    r9_stream_t stream={tls,v};
+    bb_error=bb_width=bb_height=bb_refs=0;
+    panel_io io={&stream,r8_rx,r8_tx,r8_clock,v,r8_idr,true,bank?bank+1433600:NULL};
     int rc=panel_stream(&io,ip,code);
+    bool interrupted=v->published && (rc==-5 || rc==-9);
+    if(rc==-7)printf("[R9] RTP/decoder E%u %ux%u R%u\n",bb_error,bb_width,bb_height,bb_refs);
     bb_video_destroy(v);
     if(rc==401)return "相机认证失败 401-R8";
     if(rc==403)return "相机拒绝 403-R8";
     if(rc==-8)return "相机内存不足";
-    if(rc==-7)return "视频解码失败";
+    if(interrupted)return "相机断流，正在重连";
+    if(rc==-7) {
+        switch(bb_error) {
+        case 1:return "相机 SPS 解析失败 E1";
+        case 2:return "视频尺寸超限 E2";
+        case 3:return "解码缓冲区不可用 E3";
+        case 4:return "解码器初始化失败 E4";
+        case 5:return "视频码流缓冲不足 E5";
+        case 6:return "视频帧提交失败 E6";
+        case 7:return "视频画面转换失败 E7";
+        case 8:return "视频解码异常 E8";
+        case 9:return "解码器无画面 E9";
+        default:return "相机 RTP 数据异常";
+        }
+    }
     if(rc==-9)return "相机画面超时，正在重连";
     if(rc==-2)return "相机视频格式不支持";
     if(rc==-3 || rc==-4)return "相机会话建立失败";

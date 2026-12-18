@@ -369,7 +369,7 @@ static void fleet_store(int id, const bambu_status_t *s, bool connected, bool pl
         f->chamber = s->chamber_temp;
         f->hms_count = s->hms_count;
         snprintf(f->alert, sizeof(f->alert), "%s", s->hms_count ? s->hms_summary : "");
-        snprintf(f->task, sizeof(f->task), "%s", s->task_name);
+        strlcpy(f->task, s->task_name, sizeof(f->task));
         fleet_status_at[i] = xTaskGetTickCount();
         fleet_revision++;
         break;
@@ -1298,6 +1298,16 @@ static int unique_camera(const bambuddy_printer_t *list,unsigned count,const cha
     return id;
 }
 
+bool bambuddy_camera_connecting(void)
+{
+    if (!lock) return false;
+    locked();
+    bool pending = view.configured &&
+                   (view.link == BAMBUDDY_CONNECTING || view.link == BAMBUDDY_UNREACHABLE);
+    unlocked();
+    return pending;
+}
+
 int bambuddy_camera_match(const char *serial)
 {
     if (!lock) return -1;
@@ -1482,6 +1492,8 @@ bool bambuddy_camera_read_frame(uint8_t *jpeg, size_t capacity, size_t *len, uin
     if (fresh) {
         memcpy(jpeg, cam.jpeg, cam.len);
         *seq = cam.seq;
+        /* Consumer owns a copy. Allow the producer to reuse the slot. */
+        cam.len = 0;
     }
     unlocked();
     return fresh;

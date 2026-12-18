@@ -532,7 +532,9 @@ static int connect_catalog(const char *token, session_t *candidate)
     if (used && (status = fetch_username(token, user)) != 200) return status;
     if (candidate) {
         if (!commit_session(candidate)) { message("授权保存失败，请重试登录"); return -1; }
+        xSemaphoreTake(lock, portMAX_DELAY);
         memcpy(&session, candidate, sizeof(session));
+        xSemaphoreGive(lock);
     }
     stop_mqtt();
     strcpy(username, user);
@@ -655,7 +657,7 @@ static void select_device(const command_t *command)
     memcpy(candidate, &session, sizeof(*candidate));
     strcpy(candidate->selected, devices[command->index].serial);
     bool saved = commit_session(candidate);
-    if (saved) memcpy(&session, candidate, sizeof(session));
+    if (saved) strcpy(session.selected, candidate->selected);
     wipe(candidate, sizeof(*candidate));
     free(candidate);
     if (!saved) { message("打印机选择未能保存"); return; }
@@ -673,10 +675,10 @@ static bool sign_out(void)
     free(empty);
     if (!saved) { message("退出未保存，请重试"); return false; }
     stop_mqtt();
-    wipe(&session, sizeof(session));
     wipe(challenge_account, sizeof(challenge_account));
     username[0] = 0;
     xSemaphoreTake(lock, portMAX_DELAY);
+    wipe(&session, sizeof(session));
     memset(reports, 0, sizeof(reports));
     wipe(media_codes, sizeof(media_codes));
     view.count = view.selected = 0;
@@ -892,6 +894,53 @@ static bool media_credentials_locked(const char *serial, bambu_lan_config_t *out
         out->verify_printer = true;
     }
     return ok;
+}
+
+/* Worker only. The caller owns the returned PNG. */
+uint8_t *bambu_cloud_job_cover(const char *serial, const char *name, int plate, size_t *length)
+{
+    if (!lock || !serial || !serial_valid(serial)) return NULL;
+    char *token = malloc(TOKEN_MAX);
+    if (!token) return NULL;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool selected = view.signed_in && view.selected < view.count &&
+                    !strcmp(devices[view.selected].serial, serial);
+    if (selected) strcpy(token, session.token);
+    xSemaphoreGive(lock);
+    if (!selected) {
+        free(token);
+        return NULL;
+    }
+
+    char path[128];
+    snprintf(path, sizeof(path), "/v1/user-service/my/tasks?deviceId=%s&limit=1", serial);
+    cJSON *root = NULL;
+    int status = cloud_json(path, NULL, token, &root);
+    wipe(token, TOKEN_MAX);
+    free(token);
+    const cJSON *hit = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(root, "hits"), 0);
+    const cJSON *index = cJSON_GetObjectItemCaseSensitive(hit, "plateIndex");
+    const char *title = string_field(hit, "title");
+    const char *url = string_field(hit, "cover");
+    const cJSON *state = cJSON_GetObjectItemCaseSensitive(hit, "status");
+    bool active = cJSON_IsNumber(state) && state->valueint == 1;
+    bool same = status == 200 && !strcmp(string_field(hit, "deviceId"), serial) &&
+                (active || !strcmp(title, name)) &&
+                (plate <= 0 || !cJSON_IsNumber(index) || index->valueint == plate);
+    printf("[R9] cloud tasks http=%d active=%d title_match=%d same=%d cover=%d\n",
+           status, active, !strcmp(title, name), same, *url != 0);
+    bambu_https_response_t image = {0};
+    if (same && *url) {
+        esp_err_t rc = bambu_https_cover(url, &image);
+        printf("[R9] cloud image rc=%d http=%d bytes=%u\n", rc, image.status, (unsigned)image.length);
+    }
+    cJSON_Delete(root);
+    if (image.status != 200 || image.length < 8 || memcmp(image.body, "\x89PNG\r\n\x1a\n", 8)) {
+        free(image.body);
+        return NULL;
+    }
+    *length = image.length;
+    return (uint8_t *)image.body;
 }
 
 bool bambu_cloud_media_credentials(const char *serial, bambu_lan_config_t *out)

@@ -399,7 +399,9 @@ static esp_err_t stream_session(cam_sess_t *sess)
             snprintf(sess->tls_error, sizeof(sess->tls_error), "%d 连接失败，请查IP和实况 (%d)",
                      sess->rtsp ? 322 : CONFIG_BAMBU_CAMERA_TCP_PORT, tls->connect_error);
             sess->reason = sess->tls_error;
-            relocate = tls->lan_serial[0] == 0 && tls->last_error == -1;
+            /* Resolve a stale LAN address only by the expected device serial.
+             * The rediscovery gate bounds multicast even after a reset. */
+            relocate = sess->rtsp && sess->expected_serial[0];
         } else {
             sess->reason = camera_tls_reason(sess, tls->last_error, flags);
             relocate = flags != UINT32_MAX && (flags & (MBEDTLS_X509_BADCERT_CN_MISMATCH |
@@ -556,8 +558,13 @@ static void worker_task(void *arg)
 
         }
 
+        if (sess.r8 && prior!=s_frame_seq && sess.reason &&
+            !strcmp(sess.reason,"相机断流，正在重连")) {
+            set_status(BAMBU_CAM_CONNECTING,sess.reason);
+            ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(150));
+            continue;
+        }
         if (err != ESP_OK) {
-
             set_status(BAMBU_CAM_ERROR, sess.reason ? sess.reason : "摄像头连接失败");
 
         } else {

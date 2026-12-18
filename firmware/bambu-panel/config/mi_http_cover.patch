@@ -1,0 +1,71 @@
+--- a/src/mihome_panel/port/mi_http_f101.c
++++ b/src/mihome_panel/port/mi_http_f101.c
+@@ -315,14 +315,14 @@
+ #ifdef CONFIG_APP_BAMBU_PANEL
+ /* Reuse the same bounded response parser. Cloud credentials travel only to
+  * the chosen, certificate-verified China host, without following redirects. */
+-esp_err_t bambu_https_cn(const char *path, const char *json,
+-                         const char *bearer, bambu_https_response_t *out)
++static esp_err_t bambu_https_get_or_post(const char *host, const char *path, const char *json,
++                                          const char *bearer, size_t limit, bambu_https_response_t *out)
+ {
+     if (!out || !path || *path != '/' || !clean(path) || strchr(path, ' ') ||
+         strlen(path) >= URL_LIMIT || !clean(bearer) || (bearer && strlen(bearer) >= 4096))
+         return ESP_ERR_INVALID_ARG;
+     memset(out, 0, sizeof(*out));
+-    const char *host = "api.bambulab.cn";
++
+     const int timeout_ms = 12000;
+     size_t cap = URL_LIMIT + (bearer ? strlen(bearer) : 0) + 1024;
+     char *buffer = malloc(cap);
+@@ -331,6 +331,7 @@
+     esp_tls_t *tls = esp_tls_init();
+     esp_err_t result = ESP_ERR_NO_MEM;
+     if (!buffer || !in || !response || !tls) goto done;
++    response->body_limit = limit;
+     const esp_tls_cfg_t cfg = {.timeout_ms = timeout_ms};
+     result = ESP_FAIL;
+     if (esp_tls_conn_new_sync(host, (int)strlen(host), 443, &cfg, tls) != 1) goto done;
+@@ -339,7 +340,7 @@
+     int n = snprintf(buffer, cap,
+         "%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: KSDIY-BambuPanel/0.1\r\n"
+         "X-BBL-Client-Name: KSDIY-BambuPanel\r\nX-BBL-Client-Type: homeautomation\r\n"
+-        "Accept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n%s%s%s",
++        "Accept: application/json, image/png\r\nAccept-Encoding: identity\r\nConnection: close\r\n%s%s%s",
+         json ? "POST" : "GET", path, host, bearer ? "Authorization: Bearer " : "",
+         bearer ? bearer : "", bearer ? "\r\n" : "");
+     if (n < 0 || (size_t)n >= cap) { result = ESP_ERR_INVALID_SIZE; goto done; }
+@@ -377,6 +378,33 @@
+     free(in);
+     esp_tls_conn_destroy(tls);
+     return result;
++}
++
++esp_err_t bambu_https_cn(const char *path, const char *json,
++                         const char *bearer, bambu_https_response_t *out)
++{
++    return bambu_https_get_or_post("api.bambulab.cn", path, json, bearer, 0, out);
++}
++
++esp_err_t bambu_https_cover(const char *url, bambu_https_response_t *out)
++{
++    if (!url || strncmp(url, "https://", 8) || strpbrk(url,"\r\n\t ")) return ESP_ERR_INVALID_ARG;
++    const char *start = url + 8;
++    size_t n = strcspn(start, "/");
++    char host[96];
++    if (!n || n >= sizeof(host) || !start[n]) return ESP_ERR_INVALID_ARG;
++    for (size_t i = 0; i < n; ++i)
++        if (!isalnum((unsigned char)start[i]) && start[i] != '-' && start[i] != '.')
++            return ESP_ERR_INVALID_ARG;
++    memcpy(host, start, n);
++    host[n] = 0;
++    const char *suffixes[] = {".bambulab.cn", ".bambulab.com", ".aliyuncs.com", ".bblmw.cn", ".bblmw.com"};
++    for (size_t i = 0; i < sizeof(suffixes)/sizeof(*suffixes); ++i) {
++        size_t len = strlen(suffixes[i]);
++        if (n > len && !strcmp(host + n - len, suffixes[i]))
++            return bambu_https_get_or_post(host, start + n, NULL, NULL, 192u * 1024u, out);
++    }
++    return ESP_ERR_INVALID_ARG;
+ }
+ 
+ /* Split http(s)://host[:port][/prefix] into its parts. The host is a DNS name or an

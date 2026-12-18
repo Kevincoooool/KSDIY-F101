@@ -67,6 +67,9 @@ bool bambu_cloud_verify(const char *account, const char *code);
 bool bambu_cloud_refresh(void);
 bool bambu_cloud_select(unsigned index, unsigned catalog_revision);
 bool bambu_cloud_sign_out(void);
+/* Worker only. The caller owns the returned PNG. */
+uint8_t *bambu_cloud_job_cover(const char *serial, const char *name, int plate, size_t *length);
+
 bool bambu_cloud_media_credentials(const char *serial, bambu_lan_config_t *out);
 bool bambu_cloud_set_media(const bambu_lan_config_t *cfg);
 bool bambu_cloud_copy_media(bambu_lan_config_t *out);

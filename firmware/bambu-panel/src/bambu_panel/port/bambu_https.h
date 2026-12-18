@@ -14,6 +14,8 @@ typedef struct {
     size_t length;
 } bambu_https_response_t;
 
+esp_err_t bambu_https_cover(const char *url, bambu_https_response_t *out);
+
 /* Fixed Bambu China API host. No redirects. */
 esp_err_t bambu_https_cn(const char *path, const char *json,
                          const char *bearer, bambu_https_response_t *out);

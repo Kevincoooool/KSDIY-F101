@@ -2,6 +2,8 @@
  * Bambu LAN FTPS — implicit TLS port 990, user bblp + access code.
  */
 #include "bambu_ftp.h"
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
+#include "miniz.h"
 
 #include "esp_err.h"
 #include "esp_log.h"
@@ -678,6 +680,32 @@ static esp_err_t data_skip(esp_tls_t *tls, uint32_t bytes, int *err)
 }
 
 /** 条目名是否为封面目标：Metadata/plate_<N>[_small].png（plate_idx=0 放宽为任意 plate） */
+/* ZIP method 8 uses raw DEFLATE. Both sizes are bounded by the caller. */
+static bool unpack_plate_png(uint8_t *out, uint16_t method, uint32_t packed, uint32_t size)
+{
+    if (method == 8) {
+        uint8_t *input = malloc(packed);
+        if (!input) return false;
+        memcpy(input, out, packed);
+        mz_stream stream = {0};
+        stream.next_in = input;
+        stream.avail_in = packed;
+        stream.next_out = out;
+        stream.avail_out = size;
+        bool ok = false;
+        if (mz_inflateInit2(&stream, -MZ_DEFAULT_WINDOW_BITS) == MZ_OK) {
+            ok = mz_inflate(&stream, MZ_FINISH) == MZ_STREAM_END &&
+                 !stream.avail_in && !stream.avail_out;
+            mz_inflateEnd(&stream);
+        }
+        free(input);
+        if (!ok) return false;
+    } else if (method != 0 || packed != size) {
+        return false;
+    }
+    return size >= 8 && !memcmp(out, "\x89PNG\r\n\x1a\n", 8);
+}
+
 static bool cover_name_match(const char *name, int plate_idx)
 {
     const char *pfx = "Metadata/plate_";
@@ -1057,7 +1085,8 @@ static esp_err_t fetch_cover_via_central_dir(esp_tls_t *ctrl, const char *base,
     const uint8_t *cd = out + (cd_off - tail_off);
     const uint8_t *cd_end = cd + cd_size;
     uint32_t png_off = 0;
-    uint32_t png_csize = 0;
+    uint32_t png_csize = 0, png_size = 0;
+    uint16_t png_method = 0;
     char png_name[80];
     png_name[0] = 0;
     while (cd + 46 <= cd_end) {
@@ -1078,16 +1107,20 @@ static esp_err_t fetch_cover_via_central_dir(esp_tls_t *ctrl, const char *base,
         size_t cp = fnlen < sizeof(nm) - 1 ? fnlen : sizeof(nm) - 1;
         memcpy(nm, cd + 46, cp);
         nm[cp] = 0;
-        if (!png_csize && lho != 0xFFFFFFFFu && method == 0 && csize >= 8 && csize <= out_cap &&
+        uint32_t size = rd_le32(cd + 24);
+        if (!png_csize && lho != 0xFFFFFFFFu && (method == 0 || method == 8) &&
+            csize && csize <= out_cap && size >= 8 && size <= out_cap &&
             cover_name_match(nm, plate_idx)) {
             png_off = lho;
             png_csize = csize;
+            png_size = size;
+            png_method = method;
             snprintf(png_name, sizeof(png_name), "%s", nm);
         }
         cd += rec;
     }
     if (!png_csize) {
-        ESP_LOGW(TAG, "cd: no stored plate png in %d entries", (int)cd_cnt);
+        ESP_LOGW(TAG, "cd: no supported plate png in %d entries", (int)cd_cnt);
         return ESP_ERR_NOT_FOUND;
     }
 
@@ -1105,14 +1138,14 @@ static esp_err_t fetch_cover_via_central_dir(esp_tls_t *ctrl, const char *base,
         uint32_t head_extra = (uint32_t)rd_le16(lh + 26) + rd_le16(lh + 28);
         if (data_skip(data, head_extra, &rerr) == ESP_OK &&
             data_read_full(data, out, png_csize, &rerr) == ESP_OK &&
-            out[0] == 0x89 && out[1] == 'P' && out[2] == 'N' && out[3] == 'G') {
+            unpack_plate_png(out, png_method, png_csize, png_size)) {
             if (out_len) {
-                *out_len = png_csize;
+                *out_len = png_size;
             }
             esp_tls_conn_destroy(data);
             ftp_retr_finish(ctrl);
             ESP_LOGI(TAG, "cover via cd: %s %s %u bytes @%lu/%lu", base, png_name,
-                     (unsigned)png_csize, (unsigned long)png_off, (unsigned long)fsize);
+                     (unsigned)png_size, (unsigned long)png_off, (unsigned long)fsize);
             return ESP_OK;
         }
         err = ESP_FAIL;
@@ -1244,9 +1277,10 @@ esp_err_t bambu_ftp_fetch_cover_cancellable(const bambu_lan_config_t *cfg, const
                     /* 超长名剩余部分 + extra 统称前缀 */
                     uint32_t pre = (uint32_t)exlen + (uint32_t)(fnlen - want_name);
 
-                    bool matched = cover_name_match(name, plate_idx) && method == 0;
+                    uint32_t size = method == 0 ? csize : rd_le32(hdr + 22);
+                    bool matched = cover_name_match(name, plate_idx) && (method == 0 || method == 8);
                     bool consumed = false;
-                    if (matched && ((flags & 0x08) || csize == 0)) {
+                    if (matched && method == 0 && ((flags & 0x08) || csize == 0)) {
                         /* 流式条目：zip 侧长度未知，按 PNG chunk 结构读到 IEND */
                         size_t got = 0;
                         if (z_discard(zs, pre) && z_copy_png(zs, out, out_cap, &got)) {
@@ -1270,16 +1304,15 @@ esp_err_t bambu_ftp_fetch_cover_cancellable(const bambu_lan_config_t *cfg, const
                             break;
                         }
                         consumed = true;
-                    } else if (matched && csize >= 8 && csize <= out_cap) {
+                    } else if (matched && csize && csize <= out_cap && size >= 8 && size <= out_cap) {
                         if (z_discard(zs, pre) && z_take(zs, out, csize) &&
-                            out[0] == 0x89 && out[1] == 'P' && out[2] == 'N' &&
-                            out[3] == 'G') {
+                            unpack_plate_png(out, method, csize, size)) {
                             if (out_len) {
-                                *out_len = csize;
+                                *out_len = size;
                             }
                             result = ESP_OK;
                             ESP_LOGI(TAG, "cover %s: %s %u bytes (%u KB streamed)", rel_path,
-                                     name, (unsigned)csize, (unsigned)(zs->streamed >> 10));
+                                     name, (unsigned)size, (unsigned)(zs->streamed >> 10));
                             break;
                         }
                         why = zs->err ? "png read err" : "eof";

@@ -1,0 +1,13 @@
+--- a/config-xr-mini-cliserv.h
++++ b/config-xr-mini-cliserv.h
+@@ -73,8 +73,8 @@
+ #define MBEDTLS_RSA_C
+ #define MBEDTLS_SHA1_C
+ #define MBEDTLS_SHA256_C
+-#if defined(CONFIG_APP_INTERNET_RADIO)
+-/* The radio CDN certificate chain uses SHA-384 signatures. */
++#if defined(CONFIG_APP_INTERNET_RADIO) || defined(CONFIG_APP_BAMBU_PANEL)
++/* Printer FTPS negotiates ECDHE-RSA-AES256-GCM-SHA384. */
+ #define MBEDTLS_SHA512_C
+ #endif
+ #define MBEDTLS_SSL_CLI_C

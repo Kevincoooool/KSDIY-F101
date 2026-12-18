@@ -34,6 +34,7 @@ typedef struct {
     lv_timer_t *timer;
     char camera_message[96];
     bool direct_only;
+    uint32_t opened_at;
     lv_obj_t *lens_btn;
     char lens_serial[32];
     bool switching;
@@ -146,6 +147,11 @@ static uint32_t job_update_preview(void)
         bool visible = bambu_preview_update(s_job.view.img_cam, &state, message, message_size);
         if (visible && !message[0]) strlcpy(message, "远程画面", message_size);   /* the title names Bambuddy */
         interval = visible ? 45 : 90;
+    } else if (!s_job.direct_only && serial && *serial &&
+               lv_tick_elaps(s_job.opened_at) < 25000 && bambuddy_camera_connecting()) {
+        bambu_preview_close(s_job.view.img_cam);
+        strlcpy(message, "正在连接 Bambuddy…", message_size);
+        interval = 240;
     } else if (ui_bambu_media_is_resolving()) {
         bambu_preview_close(s_job.view.img_cam);
         strlcpy(message, "正在查找打印机…", message_size);
@@ -156,6 +162,10 @@ static uint32_t job_update_preview(void)
         bambu_preview_open(s_job.view.img_cam, &cfg);
         bool visible = bambu_preview_update(s_job.view.img_cam, &state, message, message_size);
         configure = !visible && state == BAMBU_CAM_ERROR;
+        if (configure && !s_job.direct_only && serial && *serial && bambuddy_camera_connecting()) {
+            bambu_preview_close(s_job.view.img_cam);
+            s_job.opened_at = lv_tick_get();
+        }
         if (visible) interval = bambu_model_camera_rtsp(cfg.model)?25:400;
         else if (state == BAMBU_CAM_CONNECTING || state == BAMBU_CAM_STREAMING) interval = 120;
     } else {
@@ -217,8 +227,14 @@ static void job_refresh(void)
     if (v->btn_light && m.can_control)
         ui_bambu_action_btn_set_active(v->btn_light, m.chamber_light_on);
 
-    bambu_job_cover_maybe_fetch(s_job.job_cover, m.job_active && !m.remote && !ui_bambu_media_cloud_serial(),
-                                m.file_name, m.gcode_file, m.plate_idx);
+    const char *cover_serial = ui_bambu_media_cloud_serial();
+    bambu_lan_config_t local = {0};
+    bool cloud = cover_serial && *cover_serial;
+    if (!cloud && m.job_active && !m.remote && ui_bambu_copy_media_config(NULL, &local))
+        cover_serial = local.serial;
+    bambu_job_cover_maybe_fetch(s_job.job_cover, m.job_active && !m.remote,
+                                m.file_name, m.gcode_file, m.plate_idx, cover_serial, cloud);
+    memset(&local, 0, sizeof(local));
 }
 
 void job_ui_refresh(void)
@@ -391,6 +407,7 @@ static lv_obj_t *job_create(lv_obj_t *parent, void *user_data)
 
 static void job_destroy(void *user_data)
 {
+    if (s_job.view.fullscreen) job_set_fullscreen(false);
     (void)user_data;
     bambu_scroll_pause(s_job.view.root);
     if (s_job.timer) {
@@ -420,6 +437,7 @@ static void job_on_resume(void *user_data)
     (void)user_data;
     if (!ui_screen_is_landscape()) bambu_scroll_resume(s_job.view.root);
     if (s_job.timer) {
+        s_job.opened_at = lv_tick_get();
         s_job.direct_only = false;
         r7_preview_resume();
         lv_timer_resume(s_job.timer);

@@ -239,6 +239,9 @@ static bool owns_camera(void)
 /* Alternate layout for IDR snapshots. The first bank can fit a 1080p
  * reference. The second stops before the live AU and RTP input. */
 static bool snapshot_mode;
+/* R9: keep a page-aligned contiguous colMV slot in the existing IDR
+ * bank. No extra static RAM, no live AU overlap, no aliasing two slots. */
+enum { R9_MV_RESERVE = 512u * 1024u };
 static struct { void *p; unsigned bytes; } blocks[24];
 volatile unsigned bb_miss,bb_peak;
 static unsigned live_blocks;
@@ -258,14 +261,19 @@ static void *snapshot_get(unsigned size)
     unsigned slot=0;
     while(slot<24 && blocks[slot].p)++slot;
     if(slot==24)return NULL;
-    for(int i=0;i<2;i++){
+    for(int i=0;i<3;i++){
         /* Keep room for two 522240-byte motion buffers in font scratch;
          * VBV + 1080p MB32 + the third motion buffer fit in the main bank. */
         bool small=(need<=1433600 && size!=VBV_BYTES && size!=260*1024) != (i!=0);
+        /* Place ordinary small allocations after the reserved first slot.
+         * Try unreserved space first, then fall back to the full bank only
+         * if this stream cannot use the fixed layout. */
+        if(i==2) small=true;
         uintptr_t begin=(uintptr_t)(small?bb_font_scratch():s_camera_workspace);
         uintptr_t end=begin+(small?1433600:VIDEO_RESERVE);
         if(!begin) continue;
         uintptr_t pos=(begin+4095)&~(uintptr_t)4095;
+        if (small && i!=2 && need<R9_MV_RESERVE) pos+=R9_MV_RESERVE;
         while(pos<=end && end-pos>=need){
             unsigned j;
             for(j=0;j<24;j++){

@@ -31,7 +31,7 @@ void bambu_job_cover_show_placeholder(bambu_job_cover_t *c);
 
 void bambu_job_cover_maybe_fetch(bambu_job_cover_t *c, bool job_active,
                                  const char *task_name, const char *gcode_file,
-                                 int plate_idx);
+                                 int plate_idx, const char *serial, bool cloud);
 
 #ifdef __cplusplus
 }

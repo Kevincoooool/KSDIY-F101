@@ -155,6 +155,7 @@ bool bambuddy_refresh(void);
  * calling for a few seconds stops the fetches; 0 stops at once and frees the frame. */
 void bambuddy_camera_watch(unsigned interval_ms);
 /* An explicit target controls only this preview, never printer commands. */
+bool bambuddy_camera_connecting(void);
 int bambuddy_camera_match(const char *serial);
 void bambuddy_camera_target(unsigned interval_ms, int target);
 /* message: why there is no picture, or why the shown frame is stale ("" when fresh). */

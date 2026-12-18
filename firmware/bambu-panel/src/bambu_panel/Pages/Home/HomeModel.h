@@ -1,4 +1,5 @@
 #pragma once
+#include "bambu_status.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -33,8 +34,8 @@ typedef struct {
     char idle_sub[32];
     char cloud_line[80];
     char state_text[96];
-    char file_text[96];
-    char gcode_file[96];
+    char file_text[BAMBU_JOB_NAME_CAP];
+    char gcode_file[BAMBU_JOB_NAME_CAP];
     int plate_idx;
     bool job_active;
     char progress_text[16];

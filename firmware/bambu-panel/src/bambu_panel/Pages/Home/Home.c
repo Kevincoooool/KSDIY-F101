@@ -117,6 +117,7 @@ static void home_apply_photo(const HomeView_t *v, bambu_model_t model)
     lv_obj_center(v->img_photo);
     lv_obj_clear_flag(v->img_photo, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(v->lbl_photo_ph, LV_OBJ_FLAG_HIDDEN);
+    printf("[R9] photo displayed model=%d %ux%u\n", (int)model, (unsigned)pixels.width, (unsigned)pixels.height);
 }
 
 static void home_set_label(lv_obj_t *label, const char *text, const char *shown)
@@ -314,11 +315,11 @@ static void home_refresh(void)
             lv_label_set_text(lv_obj_get_child(v->btn_pause_job, 0), tr(model.can_resume ? "继续" : "暂停"));
     }
 
-    const bool cover_active = model.job_active && !model.cloud && !model.remote &&
+    const bool cover_active = model.job_active && !model.remote && model.serial[0] &&
                               model.file_text[0] && strcmp(model.file_text, "--") != 0;
     if (s_home.job_cover && v->img_job_cover && (cover_active || s_home.cover_active || !shown)) {
         bambu_job_cover_maybe_fetch(s_home.job_cover, cover_active, model.file_text,
-                                    model.gcode_file, model.plate_idx);
+                                    model.gcode_file, model.plate_idx, model.serial, model.cloud);
     }
     s_home.cover_active = cover_active;
     s_home.shown = model;
@@ -336,7 +337,7 @@ static void show_mode(bool show_fleet)
         if (s_home.shown_valid && s_home.shown.serial[0] && !s_home.shown.remote)
             single_cloud = s_home.shown.cloud;
         if (s_home.cover_active) {
-            bambu_job_cover_maybe_fetch(s_home.job_cover, false, "", "", 0);
+            bambu_job_cover_maybe_fetch(s_home.job_cover, false, "", "", 0, NULL, false);
             s_home.cover_active = false;
         }
         if (!s_home.fleet.root) {
@@ -367,6 +368,12 @@ static void open_single(bool cloud)
     show_mode(false);
     home_refresh();
     home_update_camera();
+}
+
+void home_show_selected_cloud(void)
+{
+    if (pm_page_is_top(&page_home) && s_home.root && !s_home.requested_serial[0])
+        open_single(true);
 }
 
 void home_prefer_lan(void)
@@ -438,18 +445,7 @@ static void refresh_mode(void)
         return;
     }
 
-    /* The overview hides the detail subtree. A live P2S can keep its one
-     * authenticated socket, without presenting frames or opening a new stream.
-     * Recheck ownership while visible. Pause/destroy/standby still detach it. */
-    lv_obj_t *image = s_home.view.img_camera;
-    if (bambu_preview_holds_p2s(image)) {
-        bambu_lan_config_t current = {0};
-        if (s_home.requested_serial[0] || !home_camera_config(&s_home.shown, &current) ||
-            !bambu_preview_matches(image, &current))
-            bambu_preview_close(image);
-    } else {
-        bambu_preview_close(image);
-    }
+    bambu_preview_close(s_home.view.img_camera);
     if (s_home.requested_serial[0]) {
         if (fleet_snapshot.selected < fleet_snapshot.count &&
             !strcmp(s_home.requested_serial,
@@ -469,7 +465,7 @@ static void refresh_mode(void)
 
 void home_ui_refresh(void)
 {
-    if (s_home.fleet_visible || !s_home.view.root || !lv_obj_is_valid(s_home.view.root)) {
+    if (!pm_page_is_top(&page_home) || s_home.fleet_visible || !s_home.view.root || !lv_obj_is_valid(s_home.view.root)) {
         return;
     }
     home_refresh();
@@ -628,6 +624,8 @@ static void home_on_pause(void *user_data)
     if (s_home.timer) {
         lv_timer_pause(s_home.timer);
     }
+    home_drop_photo(&s_home.view);
+    s_home.photo_model = BAMBU_MODEL_COUNT;
     bambu_job_cover_cancel(s_home.job_cover);
     bambu_preview_close(s_home.view.img_camera);
 }

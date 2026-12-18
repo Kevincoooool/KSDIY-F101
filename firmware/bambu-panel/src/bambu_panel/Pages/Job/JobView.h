@@ -6,7 +6,7 @@ typedef struct {
     lv_obj_t *root;
     lv_obj_t *content;
     lv_obj_t *img_cam;
-    lv_obj_t *cam_panel, *cam_parent, *exit_fullscreen;
+    lv_obj_t *cam_panel, *exit_fullscreen;
     bool fullscreen;
     lv_obj_t *lbl_cam_status;
     lv_obj_t *lbl_camera_name;

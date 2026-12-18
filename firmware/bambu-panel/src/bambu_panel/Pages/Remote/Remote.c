@@ -684,7 +684,7 @@ static void remote_update(lv_timer_t *t)
         return;
     }
     const bambu_status_t *s = &v.status;
-    char text[160];
+    char text[BAMBU_JOB_NAME_CAP + 64];
     snprintf(text, sizeof(text), "%s  ·  %s", v.printer_name, tr(v.printer_connected ? "在线" : "离线"));
     label_text(rp.name, text);
     visible(rp.wall, v.printer_count >= 2);

@@ -464,7 +464,8 @@ static void read_frame(frame_reader_t reader, size_t limit)
     uint8_t *rgb = NULL;
     uint32_t width = 0;
     uint32_t height = 0;
-    esp_err_t result = app_jpeg_dec_process_to(snapshot, length, 480, 270, &rgb,
+    bool remote = reader == bambuddy_camera_read_frame;
+    esp_err_t result = app_jpeg_dec_process_to(snapshot, length, remote ? 320 : 480, remote ? 180 : 270, &rgb,
                                               &width, &height);
     preview.out_of_memory = result == ESP_ERR_NO_MEM;
     if (result != ESP_OK || !rgb) return;

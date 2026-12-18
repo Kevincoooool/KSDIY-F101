@@ -33,7 +33,7 @@ extern "C" {
 #define BAMBUSTREAM_KEY_MAX     23u      /* 最长目标键 "nozzle_target_temper"=20，留余量 */
 #define BAMBUSTREAM_NUM_MAX     31u      /* JSON 数字原文上限，超过判畸形 */
 #define BAMBUSTREAM_STATE_MAX   15u      /* gcode_state 捕获上限（已知最长 "RUNNING"=7） */
-#define BAMBUSTREAM_TASK_MAX    95u      /* = sizeof(bambu_status_t.task_name) - 1 */
+#define BAMBUSTREAM_TASK_MAX    (BAMBU_JOB_NAME_CAP - 1u)
 
 typedef struct {
     uint8_t state;      /* 容器内期待什么（L_*） */

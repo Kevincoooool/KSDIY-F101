@@ -11,6 +11,7 @@ static SemaphoreHandle_t lock;
 static uint32_t revision;
 static bool tracking,dirty;
 static bambu_history_entry_t current;
+static char current_task[BAMBU_JOB_NAME_CAP];
 static char current_serial[sizeof(((bambu_svc_snapshot_t *)0)->serial)];
 void bambu_history_init(void)
 {
@@ -37,12 +38,17 @@ void bambu_history_observe(const bambu_svc_snapshot_t *s,uint32_t now)
         const bambu_status_t *p=&s->printer;
         bool active=p->state==BAMBU_PRINT_RUNNING||p->state==BAMBU_PRINT_PREPARE||p->state==BAMBU_PRINT_PAUSED;
         if(active&&p->task_name[0]){
-            if(!tracking||strcmp(current.name,p->task_name)){
-                memset(&current,0,sizeof(current));snprintf(current.name,sizeof(current.name),"%s",p->task_name);current.started=now;tracking=true;
+            if(!tracking||strcmp(current_task,p->task_name)){
+                memset(&current, 0, sizeof(current));
+                strlcpy(current_task, p->task_name, sizeof(current_task));
+                /* Keep the existing on-disk history layout. */
+                strlcpy(current.name, current_task, sizeof(current.name));
+                current.started = now;
+                tracking = true;
             }
             current.progress=p->progress_percent<0?0:p->progress_percent>100?100:p->progress_percent;
         }else if(tracking&&(p->state==BAMBU_PRINT_FINISHED||p->state==BAMBU_PRINT_FAILED||p->state==BAMBU_PRINT_IDLE)){
-            if(p->task_name[0]&&strcmp(current.name,p->task_name)){
+            if(p->task_name[0]&&strcmp(current_task,p->task_name)){
                 tracking=false;
                 xSemaphoreGive(lock);
                 return;

@@ -3,8 +3,10 @@
 #include "bambu_cover_png.h"
 
 #include "bambu_ftp.h"
-#include "bambu_profile.h"
-#include "bambu_service.h"
+#include "bambu_status.h"
+#include "ui_bambu.h"
+#include "bambu_cloud.h"
+#include <strings.h>
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -26,15 +28,16 @@ static const char *TAG = "bambu_cover";
 typedef struct {
     uint32_t gen;
     int plate_idx;
-    char gcode_file[96];
-    char task_name[96];
+    char serial[sizeof(((bambu_lan_config_t *)0)->serial)];
+    bool cloud;
+    char gcode_file[BAMBU_JOB_NAME_CAP];
+    char task_name[BAMBU_JOB_NAME_CAP];
     uint32_t owner_id;
     bool cancelled;
 } cover_req_t;
 
 typedef struct cover_done {
     uint32_t gen;
-    char key[384];
     uint8_t *png; /* decoded BGRA pixels, never compressed PNG in LVGL */
     size_t len;
     lv_image_dsc_t dsc;
@@ -46,8 +49,8 @@ struct bambu_job_cover {
     lv_obj_t *img;
     lv_obj_t *lbl_ph;
     cover_done_t *cover;
-    char cover_key[384];
-    char request_key[384];
+    char cover_key[2 * BAMBU_JOB_NAME_CAP + 64];
+    char request_key[2 * BAMBU_JOB_NAME_CAP + 64];
     uint32_t retry_at;
     uint32_t cover_gen;
     uint32_t id;
@@ -171,10 +174,11 @@ static void cover_ui_done(void *p)
         free(done);
         return;
     }
-    snprintf(c->cover_key, sizeof(c->cover_key), "%s", done->key);
+    snprintf(c->cover_key, sizeof(c->cover_key), "%s", c->request_key);
     cover_free_png(c);
     c->cover = done;
     cover_apply_scale(c, &done->dsc, done->dsc.header.w, done->dsc.header.h);
+    ESP_LOGI(TAG, "thumbnail displayed");
 }
 
 static void cover_push_one(char cands[][BAMBU_FTP_NAME_MAX], int *nc, const char *name)
@@ -235,15 +239,16 @@ static void cover_worker(void *arg)
     cover_req_t *req = arg;
     cover_done_t *done = calloc(1, sizeof(*done));
     uint8_t *buf = NULL;
-    if (done && !cover_request_cancelled(req))
+    bambu_lan_config_t cfg;
+    if (done && req->cloud && !cover_request_cancelled(req))
+        done->png = bambu_cloud_job_cover(req->serial, req->task_name, req->plate_idx, &done->len);
+    bool media_ready = done && !done->png && !cover_request_cancelled(req) &&
+        ui_bambu_copy_media_config(req->cloud ? req->serial : NULL, &cfg) &&
+        (!req->serial[0] || !strcasecmp(req->serial, cfg.serial));
+    if (media_ready) {
         buf = heap_caps_malloc(COVER_BUF_SZ, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
     if (buf) {
-        bambu_lan_config_t cfg;
-        memset(&cfg, 0, sizeof(cfg));
-        if (bambu_service_copy_lan_config(&cfg) != ESP_OK) {
-            (void)bambu_profile_load(&cfg);
-        }
-
         char cands[4][BAMBU_FTP_NAME_MAX];
         int nc = 0;
         cover_push_name(cands, &nc, req->task_name);
@@ -267,6 +272,7 @@ static void cover_worker(void *arg)
                 }
                 memcpy(rel + pos, cands[i], sl);
                 rel[pos + sl] = 0;
+                if (!bambu_ftp_is_printable_path(rel)) continue;
                 size_t len = 0;
                 if (bambu_ftp_fetch_cover_cancellable(&cfg, rel, req->plate_idx, buf,
                                                        COVER_BUF_SZ, &len, &cancel) == ESP_OK &&
@@ -285,7 +291,8 @@ static void cover_worker(void *arg)
     free(buf);
     if (done && done->png && !cover_request_cancelled(req)) {
         bambu_cover_pixels_t pixels;
-        int rc = bambu_cover_png_decode(done->png, done->len, 160, &pixels);
+        /* The largest cover widget is 96 px. Keep the video heap contiguous. */
+        int rc = bambu_cover_png_decode(done->png, done->len, 96, &pixels);
         free(done->png);
         done->png = NULL;
         if (rc == 0) {
@@ -308,10 +315,9 @@ static void cover_worker(void *arg)
         done->owner_id = req->owner_id;
         done->gen = req->gen;
         done->request = req;
-        snprintf(done->key, sizeof(done->key), "%s|%s|%d", req->task_name, req->gcode_file,
-                 req->plate_idx);
         if (!done->png) {
-            ESP_LOGD(TAG, "cover miss plate=%d", req->plate_idx);
+            ESP_LOGW(TAG, "cover miss cloud=%d plate=%d name_bytes=%u media=%d",
+                     req->cloud, req->plate_idx, (unsigned)strlen(req->task_name), media_ready);
         }
         if (ui_post(cover_ui_done, done)) {
             vTaskDelete(NULL);
@@ -380,12 +386,12 @@ void bambu_job_cover_show_placeholder(bambu_job_cover_t *c)
 
 void bambu_job_cover_maybe_fetch(bambu_job_cover_t *c, bool job_active,
                                  const char *task_name, const char *gcode_file,
-                                 int plate_idx)
+                                 int plate_idx, const char *serial, bool cloud)
 {
     if (!c || !c->img) {
         return;
     }
-    if (!job_active || !task_name || !task_name[0] || strcmp(task_name, "—") == 0) {
+    if (!job_active || (cloud && (!serial || !serial[0])) || !task_name || !task_name[0] || strcmp(task_name, "—") == 0) {
         if (c->request_key[0]) {
             bambu_job_cover_invalidate(c);
             cover_free_png(c);
@@ -394,8 +400,9 @@ void bambu_job_cover_maybe_fetch(bambu_job_cover_t *c, bool job_active,
         return;
     }
     const char *gcode = gcode_file ? gcode_file : "";
-    char key[384];
-    snprintf(key, sizeof(key), "%s|%s|%d", task_name, gcode, plate_idx);
+    char key[sizeof(c->request_key)];
+    snprintf(key, sizeof(key), "%d|%s|%s|%s|%d", cloud, serial ? serial : "",
+             task_name, gcode, plate_idx);
     uint32_t now = lv_tick_get();
     if (strcmp(key, c->request_key) != 0) {
         bambu_job_cover_invalidate(c); /* old job/plate result must not attach */
@@ -413,6 +420,8 @@ void bambu_job_cover_maybe_fetch(bambu_job_cover_t *c, bool job_active,
     req->owner_id = c->id;
     req->gen = ++c->cover_gen;
     req->plate_idx = plate_idx;
+    req->cloud = cloud;
+    if (serial) strlcpy(req->serial, serial, sizeof(req->serial));
     snprintf(req->task_name, sizeof(req->task_name), "%s", task_name);
     snprintf(req->gcode_file, sizeof(req->gcode_file), "%s", gcode);
     taskENTER_CRITICAL();

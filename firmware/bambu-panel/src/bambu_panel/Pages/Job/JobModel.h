@@ -1,4 +1,5 @@
 #pragma once
+#include "bambu_status.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -7,7 +8,7 @@ typedef struct {
     char state_text[96];
     char mode_text[64];
     char file_caption[64];
-    char file_name[96];
+    char file_name[BAMBU_JOB_NAME_CAP];
     char elapsed_text[16];
     char remaining_text[16];
     char nozzle_text[32];
@@ -31,7 +32,7 @@ typedef struct {
     bool remote;          /* status and controls through Bambuddy (LAN unreachable) */
 
     /* 模型封面拉取线索（断连分支恒为零） */
-    char gcode_file[96];  /* gcode_file 原文（X1 为 /data/… ramdisk，仅作回退候选） */
+    char gcode_file[BAMBU_JOB_NAME_CAP];  /* gcode_file 原文（X1 为 /data/… ramdisk，仅作回退候选） */
     int plate_idx;        /* 0 未知，否则 1..N */
 } JobModel_t;
 
