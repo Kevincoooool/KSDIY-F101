@@ -252,13 +252,12 @@ standby_irq_num2 = 144
 ;uart_debug_rx  |Boot串口接收的GPIO配置     |
 ;----------------------------------------------------------------------------------
 [uart_para]
-; JP1 console: PD6 TX / PD7 RX, UART4, 115200 8N1.
-; F101 User Manual Table 16-18: PD6/PD7 UART4 is Function5.
-; Function6 on PD6/PD7 is PWM0-0/PWM0-1; PE2/PE3 use a different mux.
-uart_debug_port = 4
+; Onboard USB-UART console: PB0 TX / PB1 RX, UART1, 115200 8N1.
+; F101 Port B Configuration Register: UART1 is Function4 on PB0/PB1.
+uart_debug_port = 1
 uart_debug_baudrate = 115200
-uart_debug_tx   = port:PD06<5><1><default><default>
-uart_debug_rx   = port:PD07<5><1><default><default>
+uart_debug_tx   = port:PB00<4><1><default><default>
+uart_debug_rx   = port:PB01<4><1><default><default>
 
 [uart0]
 ; PE00/PE01 与 sdc2 的 D1/D0 冲突，已让给 AIC8800 SDIO。
@@ -269,12 +268,9 @@ uart_debug_rx   = port:PD07<5><1><default><default>
 ;dma_rx_used = 0
 
 [uart1]
-; PE10 让给 AIC8800 REG_ON；PD22 与 LCD PWM7 冲突。
-; 本板不使用 uart1。
-;uart_tx   = port:PE10<6><1><default><default>
-;uart_rx   = port:PD22<5><1><default><default>
-;dma_tx_used = 0
-;dma_rx_used = 0
+; RTOS pinctrl for the console selected by [uart_para].
+uart_tx   = port:PB00<4><1><default><default>
+uart_rx   = port:PB01<4><1><default><default>
 
 [uart2]
 ; 蓝牙 HCI（H:4），115200，硬件流控
@@ -288,8 +284,7 @@ dma_tx_used = 0
 dma_rx_used = 0
 
 [uart4]
-; RTOS HAL pinctrl for the same console selected by [uart_para].
-; PD6/PD7 Function5 (not PE2/PE3 Function6).
+; UART4 on the original JP1 PD6/PD7 connector (Function5).
 uart_tx   = port:PD06<5><1><default><default>
 uart_rx   = port:PD07<5><1><default><default>
 

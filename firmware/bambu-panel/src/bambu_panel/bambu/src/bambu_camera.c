@@ -92,7 +92,7 @@ typedef struct {
     char tls_error[80];
 
     uint32_t gen;
-    bool rtsp;
+    bool rtsp, r8;
     const char *reason;
 
 } cam_sess_t;
@@ -320,6 +320,18 @@ static const char *camera_tls_reason(cam_sess_t *s, int rc, uint32_t flags)
     return s->tls_error;
 }
 
+static void camera_retry_window(cam_sess_t *s, bool productive, unsigned *failures,
+                                unsigned *delay_ms)
+{
+    /* A single missed multicast window after DHCP must not disable
+     * rediscovery for the entire lifetime of the preview. */
+    if (productive || ++*failures >= 5) {
+        s->rediscovered = false;
+        *failures = 0;
+    }
+    if (productive) *delay_ms = s->rtsp ? 500 : 2000;
+}
+
 static esp_err_t stream_session(cam_sess_t *sess)
 
 {
@@ -343,7 +355,7 @@ static esp_err_t stream_session(cam_sess_t *sess)
 
 #endif
 
-    tls_cfg.timeout_ms = CAM_TLS_TIMEOUT_MS;
+    tls_cfg.timeout_ms = sess->r8 ? 3000 : CAM_TLS_TIMEOUT_MS;
     tls_cfg.cancelled = camera_cancelled;
     tls_cfg.cancel_arg = sess;
     if (sess->expected_serial[0]) tls_cfg.printer_serial = sess->expected_serial;
@@ -353,7 +365,7 @@ static esp_err_t stream_session(cam_sess_t *sess)
     esp_tls_t *tls = esp_tls_init();
 
     if (!tls) {
-
+        sess->reason = "相机TLS内存不足";
         return ESP_ERR_NO_MEM;
 
     }
@@ -377,12 +389,21 @@ static esp_err_t stream_session(cam_sess_t *sess)
         uint32_t flags = mbedtls_ssl_get_verify_result(&tls->ssl);
         bool relocate = false;
         if (tls->clock_invalid) sess->reason="请先同步设备时间";
-        else if (!tls->tcp_connected) {
-            sess->reason=sess->rtsp?"322 未连接，请开局域网实时预览":"6000 未连接，请检查局域网";
+        else if (!tls->tcp_connected && !tls->connect_attempted) {
+            if (tls->connect_error)
+                snprintf(sess->tls_error, sizeof(sess->tls_error), "相机网络初始化失败 %d", tls->connect_error);
+            else snprintf(sess->tls_error, sizeof(sess->tls_error), "相机TLS初始化失败 %04X",
+                     0u-(unsigned)tls->last_error);
+            sess->reason = sess->tls_error;
+        } else if (!tls->tcp_connected) {
+            snprintf(sess->tls_error, sizeof(sess->tls_error), "%d 连接失败，请查IP和实况 (%d)",
+                     sess->rtsp ? 322 : CONFIG_BAMBU_CAMERA_TCP_PORT, tls->connect_error);
+            sess->reason = sess->tls_error;
             relocate = tls->lan_serial[0] == 0 && tls->last_error == -1;
         } else {
             sess->reason = camera_tls_reason(sess, tls->last_error, flags);
-            relocate = flags != UINT32_MAX && (flags & MBEDTLS_X509_BADCERT_CN_MISMATCH);
+            relocate = flags != UINT32_MAX && (flags & (MBEDTLS_X509_BADCERT_CN_MISMATCH |
+                     MBEDTLS_X509_BADCERT_NOT_TRUSTED));
         }
         ESP_LOGE(TAG, "camera TLS failed rc=%d",tls->last_error);
 
@@ -396,7 +417,16 @@ static esp_err_t stream_session(cam_sess_t *sess)
 
 
     if (sess->rtsp) {
-        sess->reason=bb_rtsp_run(tls,sess->printer_ip,sess->access_code,publish_video);
+        if (sess->r8) {
+            int retries=80;
+            while(gen==s_gen && retries-- > 0 && !bambuddy_background_idle())
+                vTaskDelay(pdMS_TO_TICKS(25));
+            if(gen!=s_gen || !bambuddy_background_idle()){
+                esp_tls_conn_destroy(tls);
+                return ESP_ERR_TIMEOUT;
+            }
+            sess->reason=bb_r8_run(tls,sess->printer_ip,sess->access_code,publish_video);
+        } else sess->reason=bb_rtsp_run(tls,sess->printer_ip,sess->access_code,publish_video);
         esp_tls_conn_destroy(tls);
         return ESP_FAIL;
     }
@@ -506,6 +536,7 @@ static void worker_task(void *arg)
     cam_sess_t sess = *(const cam_sess_t *)arg;
 
     unsigned backoff_ms = sess.rtsp?500:2000;
+    unsigned failed_sessions = 0;
 
 
 
@@ -517,7 +548,7 @@ static void worker_task(void *arg)
         esp_err_t err = stream_session(&sess);
         /* Reset on any session that published a frame. Keep backing off
          * consecutive failures, including unproductive JPEG connections. */
-        if (prior != s_frame_seq) { sess.rediscovered = false; backoff_ms = sess.rtsp ? 500 : 2000; }
+        camera_retry_window(&sess, prior != s_frame_seq, &failed_sessions, &backoff_ms);
 
         if (sess.gen != s_gen) {
 
@@ -537,11 +568,11 @@ static void worker_task(void *arg)
 
         /* Let the user leave/reopen the page or change settings after a rejection.
          * Do not repeatedly send rejected credentials. A stop notification wakes us. */
-        bool denied=sess.rtsp && sess.reason && (strstr(sess.reason,"401-") ||
+        bool denied=sess.rtsp && sess.reason && (strstr(sess.reason,"401-") || strstr(sess.reason,"403-") ||
                     !strcmp(sess.reason,"相机认证格式不兼容"));
         ulTaskNotifyTake(pdTRUE,denied ? portMAX_DELAY : pdMS_TO_TICKS(backoff_ms));
 
-        if (backoff_ms < 8000) {
+        if (backoff_ms < (sess.r8 ? 2500u : 8000u)) {
 
             backoff_ms += 1000;
 
@@ -628,6 +659,11 @@ static esp_err_t start_session_locked(const bambu_lan_config_t *cfg)
     if (!stop_session_locked()) return ESP_ERR_TIMEOUT;
     bool a1 = cfg->model == BAMBU_MODEL_A1 || cfg->model == BAMBU_MODEL_A1_MINI;
     bool rtsp = bambu_model_camera_rtsp(cfg->model);
+    bool r8 = cfg->model == BAMBU_MODEL_X2D || cfg->model == BAMBU_MODEL_H3C;
+    if (r8 && !cfg->serial[0]) {
+        set_status(BAMBU_CAM_ERROR, "请检查打印机序列号");
+        return ESP_ERR_INVALID_ARG;
+    }
     if (s_a1_slot || a1 || rtsp || s_jpeg == rgb_tx) free_frame_buffer();
     if (rtsp) {
         s_jpeg = rgb_tx;
@@ -644,7 +680,8 @@ static esp_err_t start_session_locked(const bambu_lan_config_t *cfg)
     memset(&s_worker_sess, 0, sizeof(s_worker_sess));
     strlcpy(s_worker_sess.printer_ip, cfg->printer_ip, sizeof(s_worker_sess.printer_ip));
     strlcpy(s_worker_sess.access_code, cfg->access_code, sizeof(s_worker_sess.access_code));
-    if (cfg->verify_printer)
+    s_worker_sess.r8 = r8;
+    if (cfg->verify_printer || r8)
         strlcpy(s_worker_sess.expected_serial, cfg->serial, sizeof(s_worker_sess.expected_serial));
     s_worker_sess.gen = s_gen;
     s_worker_sess.rtsp = bambu_model_camera_rtsp(cfg->model);
@@ -660,6 +697,7 @@ static esp_err_t start_session_locked(const bambu_lan_config_t *cfg)
 
     free_frame_buffer();
     memset(&s_worker_sess, 0, sizeof(s_worker_sess));
+    set_status(BAMBU_CAM_ERROR, "相机内存不足");
     return ESP_ERR_NO_MEM;
 }
 
@@ -760,4 +798,12 @@ bool bambu_camera_read_frame(uint8_t *jpeg,size_t capacity,size_t *len,uint32_t 
     }
     xSemaphoreGive(s_lock);
     return copied;
+}
+
+bool bambu_camera_rtsp_active(void)
+{
+    taskENTER_CRITICAL();
+    bool active = s_worker && s_worker_sess.rtsp;
+    taskEXIT_CRITICAL();
+    return active;
 }

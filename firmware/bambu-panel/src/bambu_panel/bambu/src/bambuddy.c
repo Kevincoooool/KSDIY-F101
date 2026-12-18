@@ -1,8 +1,9 @@
-/* Bambuddy REST client: one worker owns every request; the UI reads snapshots. */
+/* Bambuddy REST client: one worker owns REST requests; the UI reads snapshots. */
 #include "bambuddy.h"
 #include "bambu_model.h"
 #include "bambu_cJSON.h"
 #include "bambu_https.h"
+#include "bambu_camera.h"
 #include "esp_log.h"
 #include "HAL_WiFi.h"
 #include "ksdiy_power_key.h"
@@ -26,7 +27,8 @@
 #define TIMEOUT_MS 8000
 #define CAMERA_TIMEOUT_MS 18000            /* Bambuddy itself waits up to 15 s for the printer */
 #define CAMERA_LEASE_MS 6000               /* a page that stops asking stops the fetches */
-#define CAMERA_STALE_MS 30000              /* keep showing the last frame through short failures */
+#define CAMERA_STALE_MS 30000              /* wall thumbnails */
+#define PREVIEW_STALE_MS 8000
 #define TOKEN_LIFE_MS (50 * 60 * 1000)     /* camera stream tokens live 60 min */
 #define TOKEN_MAX 64
 #define FLEET_POLL_MS 5000                 /* each printer of the wall, at least */
@@ -71,11 +73,14 @@ static size_t detail_png_len;
 static bool detail_loading;
 
 static struct {
+    int target; /* negative selects the ordinary Bambuddy view */
     unsigned interval_ms;      /* 0 = nobody watching */
     TickType_t lease;          /* last bambuddy_camera_watch() */
     uint8_t *jpeg;
-    size_t len;
-    uint32_t seq;
+    size_t len, capacity;
+    uint32_t seq, generation;
+    bool running, renew;
+    unsigned failures;
     bambuddy_cam_t state;
     char message[64];
 } cam;
@@ -110,6 +115,18 @@ static void wipe(void *ptr, size_t len)
 
 static void locked(void) { xSemaphoreTake(lock, portMAX_DELAY); }
 static void unlocked(void) { xSemaphoreGive(lock); }
+
+static void camera_reset_locked(void)
+{
+    cam.generation++;
+    cam.failures = 0;
+    free(cam.jpeg);
+    cam.jpeg = NULL;
+    cam.capacity = cam.len = 0;
+    cam.message[0] = 0;
+    cam.state = cam.interval_ms ? BAMBUDDY_CAM_LOADING : BAMBUDDY_CAM_IDLE;
+    cam_frame_at = 0;
+}
 
 /* ── pure JSON mapping ─────────────────────────────────────────────── */
 
@@ -416,6 +433,7 @@ static bool load_identity(void)
     for (unsigned i = 0; i < n; ++i) keep |= found[i].id == cfg.printer_id;
     if (!keep) cfg.printer_id = n ? found[0].id : -1;
     locked();
+    if (view.printer_id != cfg.printer_id) camera_reset_locked();
     fleet_adopt_locked(found, n);
     memcpy(printers, found, sizeof(found));
     view.printer_count = n;
@@ -661,27 +679,27 @@ static int camera_call(const char *method, const char *path, size_t limit, int t
     return 0;
 }
 
-static void camera_publish(bool ok, const char *why, uint8_t *jpeg, size_t len)
+static void camera_publish(uint32_t generation, bool ok, const char *why, uint8_t *jpeg, size_t len)
 {
     TickType_t now = xTaskGetTickCount();
     locked();
-    if (!cam.interval_ms) {
+    if (!cam.interval_ms || generation != cam.generation) {
         free(jpeg);                        /* the page left while the frame was on its way */
     } else if (ok) {
         free(cam.jpeg);
         cam.jpeg = jpeg;
-        cam.len = len;
+        cam.capacity = cam.len = len;
         cam.seq++;
         cam.state = BAMBUDDY_CAM_LIVE;
         cam.message[0] = 0;
         cam_frame_at = now;
     } else {
         /* A missed refresh keeps the last frame for a while, marked stale. */
-        const bool keep = cam.jpeg && now - cam_frame_at < pdMS_TO_TICKS(CAMERA_STALE_MS);
+        const bool keep = cam.jpeg && now - cam_frame_at < pdMS_TO_TICKS(PREVIEW_STALE_MS);
         if (!keep) {
             free(cam.jpeg);
             cam.jpeg = NULL;
-            cam.len = 0;
+            cam.capacity = cam.len = 0;
         }
         cam.state = keep ? BAMBUDDY_CAM_LIVE : BAMBUDDY_CAM_ERROR;
         snprintf(cam.message, sizeof(cam.message), "%s", why);
@@ -727,7 +745,7 @@ static int camera_token(char *why, size_t cap)
 }
 
 /* One JPEG of printer_id. On failure *jpeg stays NULL and why says why. */
-static bool snapshot_fetch(int printer_id, uint8_t **jpeg, size_t *len, char *why, size_t cap)
+static bool snapshot_fetch(int printer_id, int timeout_ms, uint8_t **jpeg, size_t *len, char *why, size_t cap)
 {
     *jpeg = NULL;
     *len = 0;
@@ -739,7 +757,7 @@ static bool snapshot_fetch(int printer_id, uint8_t **jpeg, size_t *len, char *wh
                  token ? "?token=" : "", token ? cam_token : "");
         bambu_https_response_t r;
         esp_err_t rc;
-        int status = camera_call("GET", path, BAMBUDDY_CAMERA_MAX, CAMERA_TIMEOUT_MS, &r, &rc);
+        int status = camera_call("GET", path, BAMBUDDY_CAMERA_MAX, timeout_ms, &r, &rc);
         wipe(path, sizeof(path));
         if (status == 200 && r.length > 4 && (uint8_t)r.body[0] == 0xFF && (uint8_t)r.body[1] == 0xD8) {
             *jpeg = (uint8_t *)r.body;
@@ -765,13 +783,15 @@ static bool snapshot_fetch(int printer_id, uint8_t **jpeg, size_t *len, char *wh
     return false;
 }
 
-static void fetch_snapshot(void)
+#include "worker.inc"
+
+static void fetch_snapshot(uint32_t generation, int target)
 {
     uint8_t *jpeg;
     size_t len;
     char why[64] = "";
-    const bool ok = snapshot_fetch(cfg.printer_id, &jpeg, &len, why, sizeof(why));
-    camera_publish(ok, why, jpeg, len);
+    const bool ok = snapshot_fetch(target, 6500, &jpeg, &len, why, sizeof(why));
+    camera_publish(generation, ok, why, jpeg, len);
 }
 
 /* ── multi-printer wall ────────────────────────────────────────────── */
@@ -873,34 +893,44 @@ static void tiles_step(TickType_t now)
     uint8_t *jpeg;
     size_t len;
     char why[64] = "";
-    const bool ok = snapshot_fetch(id, &jpeg, &len, why, sizeof(why));
+    const bool ok = snapshot_fetch(id, CAMERA_TIMEOUT_MS, &jpeg, &len, why, sizeof(why));
     tiles_last_fetch = xTaskGetTickCount();
     if (!tiles_last_fetch) tiles_last_fetch = 1;
     tile_publish(id, ok, why, jpeg, len);
 }
 
 /* Worker: fetch when a page is watching and the previous frame is interval_ms old. */
-static void camera_step(TickType_t now)
+static void camera_step(void)
 {
     unsigned interval;
     locked();
+    TickType_t now = xTaskGetTickCount();
     if (cam.interval_ms && now - cam.lease >= pdMS_TO_TICKS(CAMERA_LEASE_MS)) {
         cam.interval_ms = 0;               /* the page went away without saying so */
-        free(cam.jpeg);
-        cam.jpeg = NULL;
-        cam.len = 0;
-        cam.state = BAMBUDDY_CAM_IDLE;
+        camera_reset_locked();
     }
     interval = cam.interval_ms;
+    bool busy = cam.running;
+    int target = cam.target >= 0 ? cam.target : cfg.printer_id;
+    bool stream = interval && interval <= 1500 && cam.failures < 2;
+    uint32_t generation = cam.generation;
+    if (cam.renew) {
+        cam.renew = false;
+        wipe(cam_token,sizeof(cam_token));
+    }
     unlocked();
-    if (!interval || cfg.printer_id < 0) return;
+    if (!interval || target < 0 || busy) return;
+    if (stream && stream_start(generation,target)) return;
     if (cam_done_at && now - cam_done_at < pdMS_TO_TICKS(interval)) return;
-    fetch_snapshot();
+    fetch_snapshot(generation,target);
     cam_done_at = xTaskGetTickCount();
 }
 
 static void camera_forget_token(void)
 {
+    locked();
+    camera_reset_locked();
+    unlocked();
     wipe(cam_token, sizeof(cam_token));
     cam_tokenless = false;
 }
@@ -954,6 +984,9 @@ static void handle(command_t *c)
 {
     switch (c->kind) {
     case CMD_CONFIGURE: {
+        if (!c->key[0] && (!cfg.key[0] || strcmp(c->url,cfg.url))) {
+            result(false,"请填写新地址的 API Key");return;
+        }
         stored_t previous = cfg;
         memset(&cfg, 0, sizeof(cfg));
         cfg.version = 1;
@@ -991,11 +1024,13 @@ static void handle(command_t *c)
         break;
     case CMD_SELECT:
         cfg.printer_id = c->value;
-        save();
         locked();
+        camera_reset_locked();
+        cam_done_at = 0;
         view.has_status = false;
         queue_count = 0;
         unlocked();
+        save();
         load_identity();
         poll_status();
         poll_queue();
@@ -1031,6 +1066,18 @@ static void handle(command_t *c)
     wipe(c, sizeof(*c));
 }
 
+/* Only the REST worker may close its idle TLS connection. A local camera
+ * waits for this acknowledgement before reserving the H.264 buffers. */
+static bool background_idle;
+bool bambuddy_background_idle(void)
+{
+    if (!lock) return true;
+    locked();
+    bool ready = !view.configured || (background_idle && !cam.running);
+    unlocked();
+    return ready;
+}
+
 static void worker(void *arg)
 {
     (void)arg;
@@ -1043,15 +1090,35 @@ static void worker(void *arg)
             continue;
         }
         command_t c;
-        if (xQueueReceive(commands, &c, pdMS_TO_TICKS(500)) == pdTRUE) {
-            locked(); view.busy = true; unlocked();
+        locked();
+        bool retry = cam.interval_ms && cam.interval_ms <= 1500 && !cam.running;
+        unlocked();
+        if (xQueueReceive(commands, &c, pdMS_TO_TICKS(retry ? 100 : 500)) == pdTRUE) {
+            locked(); background_idle = false; view.busy = true; unlocked();
             handle(&c);
             locked(); view.busy = false; unlocked();
             if (c.kind == CMD_CONFIGURE || c.kind == CMD_SELECT || c.kind == CMD_REFRESH) identified = true;
             last_poll = xTaskGetTickCount();
             continue;
         }
+        if (bambu_camera_rtsp_active()) {
+            bambu_http_drop_idle();
+            locked(); background_idle = true; unlocked();
+            continue;
+        }
+        locked(); background_idle = false; unlocked();
         if (!cfg.url[0] || !HAL_WiFi_IsConnected()) { identified = false; continue; }
+        /* During a cloud preview the cloud service owns status updates.
+         * Never parse another HTTPS trust chain on top of the video buffers. */
+        locked();
+        bool dedicated = cam.interval_ms && cam.target >= 0;
+        bool streaming = cam.running;
+        unlocked();
+        if (dedicated || streaming) {
+            bambu_http_drop_idle();
+            camera_step();
+            continue;
+        }
         TickType_t now = xTaskGetTickCount();
         if (!identified) {
             /* Saved server: identify once per link-up, then poll; back off after failures. */
@@ -1073,7 +1140,7 @@ static void worker(void *arg)
             poll_queue();
         }
         if (identified) {
-            camera_step(xTaskGetTickCount());
+            camera_step();
             fleet_step(xTaskGetTickCount());
             tiles_step(xTaskGetTickCount());
         }
@@ -1219,20 +1286,42 @@ bool bambuddy_print(const bambuddy_print_t *job)
     return post(&c);
 }
 
+static int unique_camera(const bambuddy_printer_t *list,unsigned count,const char *serial)
+{
+    if (!serial || !*serial || strlen(serial) >= sizeof(list->serial)) return -1;
+    int id = -1;
+    for (unsigned i=0; i<count; ++i) {
+        if (strcasecmp(list[i].serial,serial)) continue;
+        if (id >= 0) return -1;
+        id = list[i].id;
+    }
+    return id;
+}
+
+int bambuddy_camera_match(const char *serial)
+{
+    if (!lock) return -1;
+    locked();
+    int id = view.configured && view.link == BAMBUDDY_ONLINE ?
+             unique_camera(printers,view.printer_count,serial) : -1;
+    unlocked();
+    return id;
+}
+
 void bambuddy_camera_watch(unsigned interval_ms)
+{
+    bambuddy_camera_target(interval_ms,-1);
+}
+
+void bambuddy_camera_target(unsigned interval_ms,int target)
 {
     if (!lock) return;
     locked();
-    if (!interval_ms) {
-        free(cam.jpeg);
-        cam.jpeg = NULL;
-        cam.len = 0;
-        cam.state = BAMBUDDY_CAM_IDLE;
-    } else if (!cam.interval_ms) {
-        cam.state = BAMBUDDY_CAM_LOADING;
-        cam.message[0] = 0;
+    if (cam.interval_ms != interval_ms || cam.target != target) {
+        cam.target = target;
+        cam.interval_ms = interval_ms;
+        camera_reset_locked();
     }
-    cam.interval_ms = interval_ms;
     cam.lease = xTaskGetTickCount();
     unlocked();
 }
@@ -1331,12 +1420,63 @@ bambuddy_cam_t bambuddy_tile_status(int printer_id, char *message, size_t cap)
     return state;
 }
 
+bool bambuddy_camera_take(uint8_t **jpeg, size_t *capacity, size_t *len, uint32_t *seq)
+{
+    if (!lock || !jpeg || !capacity || !len || !seq) return false;
+    locked();
+    if (!cam.jpeg || !cam.len || cam.seq == *seq || cam.state != BAMBUDDY_CAM_LIVE) {
+        unlocked();
+        return false;
+    }
+    uint8_t *old = *jpeg;
+    size_t old_capacity = *capacity;
+    *jpeg = cam.jpeg;
+    *capacity = cam.capacity;
+    *len = cam.len;
+    *seq = cam.seq;
+    cam.jpeg = cam.running ? old : NULL;
+    cam.capacity = cam.running ? old_capacity : 0;
+    cam.len = 0;
+    bool recycle = cam.running;
+    unlocked();
+    if (!recycle) free(old);
+    return true;
+}
+
+void bambuddy_camera_diagnostics(const char *model)
+{
+    if (!lock) return;
+    int id = -1;
+    unsigned matches = 0;
+    locked();
+    if (model && (!strcmp(model,"H3C") || !strcmp(model,"X2D"))) {
+        for (unsigned i = 0; i < view.printer_count; ++i) {
+            if (!strcasecmp(printers[i].model,model)) {
+                id=printers[i].id;
+                ++matches;
+            }
+        }
+    }
+    int current = view.printer_id;
+    unsigned seq = cam.seq;
+    bool running = cam.running;
+    bool matched = cam.interval_ms && cam.target >= 0;
+    unlocked();
+    if (model) {
+        bool ok = matches == 1 && (id == current || bambuddy_select_printer(id));
+        printf("[R7] select=%d\n",ok);
+    } else {
+        printf("[R8] matched=%d\n",matched);
+        printf("[R7] rx=%u running=%d\n",seq,running);
+    }
+}
+
 bool bambuddy_camera_read_frame(uint8_t *jpeg, size_t capacity, size_t *len, uint32_t *seq)
 {
     if (len) *len = 0;
     if (!lock || !len || !seq) return false;
     locked();
-    bool fresh = cam.jpeg && cam.seq != *seq;
+    bool fresh = cam.state == BAMBUDDY_CAM_LIVE && cam.jpeg && cam.len && cam.seq != *seq;
     if (fresh) *len = cam.len;
     fresh = fresh && jpeg && cam.len <= capacity;
     if (fresh) {

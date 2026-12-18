@@ -423,8 +423,10 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                 xSemaphoreGive(lock);
                 return;
             }
-            if(report->fresh_session && esp_timer_get_time()-report->last_report>STATUS_FRESH_TIME)
+            if(!report->fresh_session || esp_timer_get_time()-report->last_report>STATUS_FRESH_TIME){
+                memset(&report->status.camera,0,sizeof(report->status.camera));
                 bambu_filament_reset(&report->status);
+            }
             bool base=bambu_status_stream_finish(&stream,&report->status);
             /* AMS-only deltas have no scalar fields recognized by the stream parser. */
             if (bambu_status_apply_report_json(&report->status,event->data,(size_t)event->data_len) || base) {
@@ -953,6 +955,18 @@ static void copy_view_locked(bambu_cloud_view_t *out)
     if (isfinite(status->nozzle_temp)) out->metrics |= BAMBU_CLOUD_NOZZLE;
     if (isfinite(status->bed_temp)) out->metrics |= BAMBU_CLOUD_BED;
     if (isfinite(status->chamber_temp)) out->metrics |= BAMBU_CLOUD_CHAMBER;
+}
+
+bool bambu_cloud_liveview(const char *serial, bb_liveview_t *out)
+{
+    if(!lock || !serial || !*serial || !out)return false;
+    xSemaphoreTake(lock,portMAX_DELAY);
+    const printer_report_t *r=selected_report();
+    bool ok=view.signed_in && r && !strcmp(r->serial,serial) &&
+            report_is_live(r,esp_timer_get_time());
+    if(ok)*out=r->status.camera;
+    xSemaphoreGive(lock);
+    return ok;
 }
 
 void bambu_cloud_selected_snapshot(bambu_cloud_view_t *out, bambu_cloud_device_t *selected)

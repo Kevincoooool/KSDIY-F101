@@ -298,9 +298,11 @@ static const char *play(link_t_bb *s,bb_publish_fn publish)
         if (s->basic) return "相机拒绝 401-B";
         return s->qop ? "相机拒绝 401-DQ" : "相机拒绝 401-D";
     }
-    if (rc!=200) return "请开启局域网实时预览";
+    if (rc==403) return "相机拒绝 403-D";
+    if (rc!=200) return rc<100?"相机网络响应异常":"相机预览请求失败";
     if (!describe(s,body)) return "摄像头未提供 H.264 视频";
     rc=transact(s,"SETUP",s->track,"Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n",&body);
+    if (rc==403) return "相机拒绝 403-SETUP";
     if (rc==401 || rc==-401) return "相机拒绝 401-SETUP";
     if (rc!=200 || !field(s->buf,"Session",s->session,sizeof(s->session))) return "摄像头会话建立失败";
     s->session[strcspn(s->session,"; \t")]=0;
@@ -314,6 +316,7 @@ static const char *play(link_t_bb *s,bb_publish_fn publish)
     rc=transact(s,"PLAY",s->uri,"",&body);
     if (rc==457 || rc==400)
         rc=transact(s,"PLAY",s->uri,"Range: npt=now-\r\n",&body);
+    if (rc==403) return "相机拒绝 403-PLAY";
     if (rc==401 || rc==-401) return "相机拒绝 401-PLAY";
     if (rc!=200) {
         if (rc<100 || rc>599) return "PLAY 响应异常";

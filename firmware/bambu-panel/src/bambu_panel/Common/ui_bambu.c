@@ -42,7 +42,7 @@ bool ui_bambu_lan_matches(const char *serial, const bambu_svc_snapshot_t *snap)
            !strcasecmp(serial, snap->serial);
 }
 
-static bool selected_matches(const char *serial)
+bool ui_bambu_selected_matches(const char *serial)
 {
     bambu_cloud_view_t cloud;
     bambu_cloud_device_t selected;
@@ -58,7 +58,7 @@ bool ui_bambu_copy_media_config(const char *serial, bambu_lan_config_t *out)
         return out->serial[0] && out->printer_ip[0] && out->access_code[0];
     }
 
-    if (!selected_matches(serial)) return false;
+    if (!ui_bambu_selected_matches(serial)) return false;
     /* A LAN connection entered for the selected cloud printer exists only
        in the service. Prefer it to an older cloud or saved access code. */
     if (bambu_service_copy_lan_config(out) == ESP_OK && !strcasecmp(serial, out->serial) &&
@@ -92,7 +92,7 @@ static void media_search_done(void *arg)
     bool current = cloud_media && request->generation == media_generation;
     media_request = NULL;
     if (current) {
-        if (selected_matches(request->cfg.serial)) {
+        if (ui_bambu_selected_matches(request->cfg.serial)) {
             strlcpy(media_serial, request->cfg.serial, sizeof(media_serial));
             if (request->cfg.printer_ip[0]) bambu_cloud_set_media(&request->cfg);
         }

@@ -32,6 +32,8 @@ uint8_t *bb_a1_claim_rx(size_t limit);
 void bb_a1_release_rx(void);
 uint8_t *bb_a1_pin_snapshot(size_t limit);
 void bb_a1_unpin_snapshot(void);
+uint8_t *bb_remote_pin_snapshot(size_t limit);
+void bb_remote_unpin_snapshot(void);
 int bb_a1_can_save(size_t length);
 esp_err_t app_jpeg_dec_init(void);
 esp_err_t app_jpeg_dec_deinit(void);

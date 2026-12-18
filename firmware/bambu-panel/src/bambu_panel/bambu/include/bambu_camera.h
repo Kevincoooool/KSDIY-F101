@@ -20,6 +20,8 @@ typedef enum {
 } bambu_cam_state_t;
 
 void bambu_camera_init(void);
+bool bambu_camera_rtsp_active(void);
+bool bambuddy_background_idle(void);
 esp_err_t bambu_camera_start(const bambu_lan_config_t *cfg);
 void bambu_camera_stop(void);
 

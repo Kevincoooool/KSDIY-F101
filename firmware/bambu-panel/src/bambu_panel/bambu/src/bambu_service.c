@@ -576,7 +576,10 @@ static void mqtt_event(void *handler_args, esp_event_base_t base, int32_t event_
             s_last_status_us = 0;
             /* After standby the last report stays up until pushall replaces it. */
             if (!s_snap.resuming) bambu_status_reset(&s_snap.printer);
-            else bambu_filament_reset(&s_snap.printer);
+            else {
+                memset(&s_snap.printer.camera,0,sizeof(s_snap.printer.camera));
+                bambu_filament_reset(&s_snap.printer);
+            }
         }
         xSemaphoreGive(s_lock);
         s_stream_active = false;
@@ -840,6 +843,51 @@ void bambu_service_stop(void)
     bambu_status_reset(&s_snap.printer);copy_msg("未连接");
     xSemaphoreGive(s_lock);
     if(s_worker)xTaskNotifyGive(s_worker);
+}
+
+static bool liveview_matches_locked(const char *serial)
+{
+    return serial && *serial && s_gen==s_active_gen && s_requested_running &&
+           s_snap.connected && serial_eq_i(s_snap.serial,serial);
+}
+
+bool bambu_service_liveview(const char *serial,bb_liveview_t *out)
+{
+    if(!s_lock || !out)return false;
+    xSemaphoreTake(s_lock,portMAX_DELAY);
+    bool ok=liveview_matches_locked(serial);
+    if(ok)*out=s_snap.printer.camera;
+    xSemaphoreGive(s_lock);
+    return ok;
+}
+
+/* Validate the displayed serial and next lens under the same transport
+ * lock as the publish. Never redirect a queued tap to a different printer. */
+esp_err_t bambu_service_switch_view(const char *serial,int target)
+{
+    if(!s_transport_lock || !s_lock || target<0 || target>255)return ESP_ERR_INVALID_STATE;
+    char json[168];
+    int len=snprintf(json,sizeof(json),
+        "{\"camera\":{\"command\":\"change_liveview_cam_idx\",\"sequence_id\":\"%lu\","
+        "\"camera_id\":%d,\"peer_name\":\"studio\",\"version\":1}}",
+        (unsigned long)reserve_sequence(),target);
+    if(len<=0 || (size_t)len>=sizeof(json))return ESP_FAIL;
+    xSemaphoreTake(s_transport_lock,portMAX_DELAY);
+    xSemaphoreTake(s_lock,portMAX_DELAY);
+    esp_err_t rc=ESP_ERR_INVALID_STATE;
+    const bb_liveview_t *cam=&s_snap.printer.camera;
+    if(s_mqtt && liveview_matches_locked(serial) && cam->ready!=BB_CAM_RELEASED &&
+       cam->ready!=BB_CAM_ABSENT && target==bb_next_camera(cam)){
+        rc=control_policy_locked();
+        if(rc==ESP_OK){
+            char topic[80];
+            snprintf(topic,sizeof(topic),"device/%s/request",s_cfg.serial);
+            if(esp_mqtt_client_publish(s_mqtt,topic,json,0,0,0)<0)rc=ESP_FAIL;
+        }
+    }
+    xSemaphoreGive(s_lock);
+    xSemaphoreGive(s_transport_lock);
+    return rc;
 }
 
 void bambu_service_snapshot(bambu_svc_snapshot_t *out)

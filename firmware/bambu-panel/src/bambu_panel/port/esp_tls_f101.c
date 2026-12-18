@@ -1,5 +1,6 @@
 /* F101 native TLS; all contexts are connection-local. No simulator backend. */
 #include "esp_tls.h"
+#include "camera_intermediates.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -115,25 +116,32 @@ static int tcp_connect(esp_tls_t *t, const char *host, int port, int timeout_ms)
         direct.ai_addr=(struct sockaddr*)&ip;direct.ai_addrlen=sizeof(ip);
         addresses=&direct;
     } else resolved=lwip_getaddrinfo(host,port_text,&hints,&addresses);
-    if(resolved){ESP_LOGW("tls","resolve failed rc=%d",resolved);return -1;}
+    if(resolved){t->connect_error=resolved;ESP_LOGW("tls","resolve failed rc=%d",resolved);return -1;}
     int result=-1;
     for(a=addresses;a && !f101_tls_cancelled(t);a=a->ai_next){
         int fd=lwip_socket(a->ai_family,a->ai_socktype,a->ai_protocol);
-        if(fd<0){ESP_LOGW("tls","socket failed errno=%d",errno);continue;}
+        if(fd<0){t->connect_error=errno;ESP_LOGW("tls","socket failed errno=%d",errno);continue;}
         int nonblocking=1;
         if(ioctlsocket(fd,FIONBIO,&nonblocking)!=0){
+            t->connect_error=errno;
             ESP_LOGW("tls","socket nonblocking failed errno=%d",errno);lwip_close(fd);continue;
         }
+        t->connect_attempted = true;
         int rc=lwip_connect(fd,a->ai_addr,a->ai_addrlen);
         int connect_errno=errno;
         if(rc!=0){
-            if(connect_errno!=EINPROGRESS && connect_errno!=115){ESP_LOGW("tls","connect pending rc=%d errno=%d expected=%d",rc,connect_errno,EINPROGRESS);}
+            if (connect_errno != EINPROGRESS && connect_errno != 115) {
+                t->connect_error = connect_errno;
+                lwip_close(fd);
+                continue;
+            }
             int selected = wait_for_connect(t, fd, timeout_ms);
             if(selected>0){
                 int error=0;socklen_t n=sizeof(error);
                 rc=lwip_getsockopt(fd,SOL_SOCKET,SO_ERROR,&error,&n);
-                if(rc!=0 || error){ESP_LOGW("tls","connect completion rc=%d socket_error=%d errno=%d",rc,error,errno);rc=-1;}
+                if(rc!=0 || error){t->connect_error=rc!=0 ? errno : error;ESP_LOGW("tls","connect completion rc=%d socket_error=%d errno=%d",rc,error,errno);rc=-1;}
             } else {
+                t->connect_error=selected==0 ? ETIMEDOUT : errno;
                 if (!f101_tls_cancelled(t)) ESP_LOGW("tls","connect select rc=%d errno=%d",selected,errno);
                 rc = -1;
             }
@@ -189,6 +197,11 @@ int esp_tls_conn_new_sync(const char *host, int host_len, int port,
         size_t root_len = serial ? sizeof(printer_ca_pem) : mi_http_ca_pem_len;
         rc = mbedtls_x509_crt_parse(&t->ca, roots, root_len);
         if (rc < 0 || !t->ca.raw.p) goto fail;
+        if (serial && port == 322) {
+            stage = "camera intermediates";
+            rc = add_camera_intermediates(&t->ca);
+            if (rc != 0) goto fail;
+        }
         mbedtls_ssl_conf_ca_chain(&t->config, &t->ca, NULL);
         mbedtls_ssl_conf_authmode(&t->config, MBEDTLS_SSL_VERIFY_REQUIRED);
     } else {

@@ -20,19 +20,68 @@ typedef struct {
     size_t jpeg_length;
     bool explicit_config;
     uint32_t token;
+    const char *waiting_camera;
+    uint32_t camera_poll, attempt;
+    int lens;
     bool out_of_memory;
     uint32_t last_live_tick;
+    int target;
+    uint32_t last_render;
+    bool received;
     unsigned remote_ms;     /* nonzero: frames come from Bambuddy snapshots at this pace */
 } preview_t;
 
 typedef struct {
     uint32_t generation;
+    int lens;
     bambu_lan_config_t config;
     bool start;
     bool explicit_config;
 } preview_request_t;
 
 static preview_t preview;
+static TaskHandle_t worker_handle;
+static uint32_t submitted, drawn_sequence;
+static volatile uint32_t drawn, last_decode_ms, presses, max_gap_ms;
+static uint32_t last_poll;
+static bool was_pressed;
+
+/* Count only new frames that reached the Job image draw callback. */
+void r7_preview_draw(lv_event_t *e)
+{
+    if (preview.image == lv_event_get_target(e) && preview.descriptor.data &&
+        submitted != drawn_sequence) {
+        drawn_sequence=submitted;
+        drawn++;
+    }
+}
+
+bool r7_touch_busy(void)
+{
+    uint32_t now=lv_tick_get();
+    uint32_t elapsed=now-last_poll;
+    if (last_poll && elapsed>max_gap_ms) max_gap_ms=elapsed;
+    last_poll=now;
+    bool pressed=false;
+    for (lv_indev_t *d=lv_indev_get_next(NULL); d; d=lv_indev_get_next(d))
+        if (lv_indev_get_type(d)==LV_INDEV_TYPE_POINTER &&
+            lv_indev_get_state(d)==LV_INDEV_STATE_PRESSED) pressed=true;
+    if (pressed && !was_pressed) presses++;
+    was_pressed=pressed;
+    return pressed;
+}
+
+void r7_preview_resume(void)
+{
+    last_poll=max_gap_ms=0;
+    was_pressed=false;
+}
+
+void r7_preview_stats(void)
+{
+    printf("[R7] drawn=%u decode_ms=%u presses=%u poll_max_ms=%u\n",
+           (unsigned)drawn,(unsigned)last_decode_ms,(unsigned)presses,(unsigned)max_gap_ms);
+}
 static TaskHandle_t worker_handle;
 static preview_request_t pending;
 static uint32_t completed;
@@ -62,6 +111,7 @@ static void preview_worker(void *arg)
     (void)arg;
     bambu_lan_config_t active = {0};
     bool have_active = false;
+    int active_lens=-1;
     for (;;) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         taskENTER_CRITICAL();
@@ -80,10 +130,10 @@ static void preview_worker(void *arg)
             if (cfg->printer_ip[0] && cfg->access_code[0] &&
                 (bambu_model_camera_rtsp(cfg->model) || bambu_model_camera_tcp_jpeg(cfg->model))) {
                 bambu_cam_state_t state = BAMBU_CAM_STOPPED;
-                if (have_active && camera_config_equal(&active, cfg))
+                if (have_active && active_lens==request.lens && camera_config_equal(&active, cfg))
                     bambu_camera_get_status(&state, NULL, 0);
                 started = state != BAMBU_CAM_STOPPED || bambu_camera_start(cfg) == ESP_OK;
-                if (started) active = *cfg;
+                if (started) { active = *cfg; active_lens=request.lens; }
             } else {
                 bambu_camera_stop();
                 /* Populate the existing unsupported/error status for the new page. */
@@ -116,6 +166,7 @@ static uint32_t queue_operation(bool start)
     if (++pending.generation == 0) ++pending.generation;
     uint32_t token = pending.generation;
     pending.start = start;
+    pending.lens = preview.lens;
     pending.explicit_config = start && preview.explicit_config;
     pending.config = preview.config;
     taskEXIT_CRITICAL();
@@ -173,7 +224,8 @@ static void release_image(void)
         snapshot = NULL;
         snapshot_capacity = 0;
         snapshot_pinned = false;
-        bb_a1_unpin_snapshot();
+        if (preview.remote_ms) bb_remote_unpin_snapshot();
+        else bb_a1_unpin_snapshot();
     }
     memset(&preview, 0, sizeof(preview));
 }
@@ -231,8 +283,32 @@ bool bambu_preview_matches(lv_obj_t *image, const bambu_lan_config_t *config)
 
 void bambu_preview_open(lv_obj_t *image, const bambu_lan_config_t *config)
 {
-    if (standby_active || !image ||
-        (preview.image == image && !preview.remote_ms && same_config(config))) return;
+    if(standby_active || !image)return;
+    bool same=preview.image==image && !preview.remote_ms && same_config(config);
+    if(same && lv_tick_elaps(preview.camera_poll)<300)return;
+    bb_liveview_t cam={0};
+    if(config){
+        bool local=bambu_service_liveview(config->serial,&cam);
+        if(!local || (!cam.count && !cam.ready && !cam.have_current))
+            bambu_cloud_liveview(config->serial,&cam);
+    }
+    const char *wait=bb_camera_wait(&cam);
+    int lens=cam.have_current && cam.count>=2?cam.current:-1;
+    if(same && preview.lens==lens && !!preview.waiting_camera==!!wait){
+        preview.camera_poll=lv_tick_get();
+        preview.waiting_camera=wait;
+        /* Allocation or task creation failed before a retry worker existed. */
+        if(!wait && lv_tick_elaps(preview.attempt)>=6000){
+            taskENTER_CRITICAL();
+            bool retry=!preview.token || (completed==preview.token && !stream_started);
+            taskEXIT_CRITICAL();
+            if(retry){
+                preview.attempt=lv_tick_get();
+                preview.token=queue_operation(true);
+            }
+        }
+        return;
+    }
 
     if (release_timer) {
         lv_timer_delete(release_timer);
@@ -256,13 +332,29 @@ void bambu_preview_open(lv_obj_t *image, const bambu_lan_config_t *config)
     }
     preview.explicit_config = config != NULL;
     if (config) preview.config = *config;
-    preview.token = queue_operation(true);
+    preview.camera_poll=preview.attempt=lv_tick_get();
+    preview.lens=lens;
+    preview.waiting_camera=wait;
+    if(wait){
+        if(worker_handle)queue_operation(false);
+    }else preview.token=queue_operation(true);
 }
 
 void bambu_preview_open_remote(lv_obj_t *image, unsigned interval_ms)
 {
+    bambu_preview_open_target(image,interval_ms,-1);
+}
+
+bool bambu_preview_stalled(lv_obj_t *image, int target)
+{
+    return preview.image == image && preview.remote_ms && preview.target == target &&
+           lv_tick_elaps(preview.last_render) > (preview.received ? 6500u : 10000u);
+}
+
+void bambu_preview_open_target(lv_obj_t *image, unsigned interval_ms, int target)
+{
     if (standby_active || !image || !interval_ms) return;
-    if (preview.image == image && preview.remote_ms) {
+    if (preview.image == image && preview.remote_ms && preview.target == target) {
         preview.remote_ms = interval_ms;
         return;
     }
@@ -273,10 +365,17 @@ void bambu_preview_open_remote(lv_obj_t *image, unsigned interval_ms)
     release_image();
     preview.image = image;
     lv_obj_add_flag(image, LV_OBJ_FLAG_HIDDEN);
+    preview.received = false;
+    preview.target = target;
+    preview.last_render = lv_tick_get();
     preview.remote_ms = interval_ms;
     /* A LAN stream left over from the previous page has no printer to talk to now. */
-    if (stream_started) queue_operation(false);
-    bambuddy_camera_watch(interval_ms);
+    /* Supersede even a pending LAN start before borrowing VE memory. */
+    if (worker_handle) queue_operation(false);
+    free(snapshot);
+    snapshot = NULL;
+    snapshot_capacity = 0;
+    bambuddy_camera_target(interval_ms,target);
 }
 
 void bambu_preview_release_idle(void)
@@ -410,10 +509,25 @@ esp_err_t bambu_preview_copy_displayed_jpeg(lv_obj_t *image, uint8_t **jpeg,
 static bool update_remote(lv_obj_t *image, bambu_cam_state_t *state,
                           char *message, size_t message_size)
 {
-    bambuddy_camera_watch(preview.remote_ms);   /* renews the lease */
+    bambuddy_camera_target(preview.remote_ms,preview.target);   /* renews the lease */
     char why[64];
     const bambuddy_cam_t remote = bambuddy_camera_status(why, sizeof(why));
-    if (remote == BAMBUDDY_CAM_LIVE) read_frame(bambuddy_camera_read_frame, BAMBUDDY_CAMERA_MAX);
+    if (remote == BAMBUDDY_CAM_LIVE) {
+        if (!snapshot && !preview.descriptor.data) {
+            snapshot = bb_remote_pin_snapshot(BAMBUDDY_CAMERA_MAX);
+            snapshot_pinned = snapshot != NULL;
+            snapshot_capacity = snapshot ? BAMBUDDY_CAMERA_MAX : 0;
+        }
+        unsigned previous=bb_bound;
+        uint32_t started=lv_tick_get();
+        read_frame(bambuddy_camera_read_frame, BAMBUDDY_CAMERA_MAX);
+        if (previous != bb_bound) {
+            last_decode_ms=lv_tick_elaps(started);
+            preview.received=true;
+            preview.last_render=lv_tick_get();
+            submitted++;
+        }
+    }
     const bool visible = remote == BAMBUDDY_CAM_LIVE && preview.descriptor.data;
     *state = visible ? BAMBU_CAM_STREAMING :
              remote == BAMBUDDY_CAM_ERROR ? BAMBU_CAM_ERROR : BAMBU_CAM_CONNECTING;
@@ -432,6 +546,11 @@ bool bambu_preview_update(lv_obj_t *image, bambu_cam_state_t *state,
     strlcpy(message, "未开启", message_size);
     if (!image || image != preview.image) return false;
     if (preview.remote_ms) return update_remote(image, state, message, message_size);
+    if(preview.waiting_camera){
+        *state=BAMBU_CAM_CONNECTING;
+        strlcpy(message,preview.waiting_camera,message_size);
+        return false;
+    }
 
     taskENTER_CRITICAL();
     const bool waiting = preview.token && completed != preview.token;
@@ -474,7 +593,12 @@ bool bambu_preview_update(lv_obj_t *image, bambu_cam_state_t *state,
     if(started && preview.descriptor.data &&
        (*state==BAMBU_CAM_CONNECTING || *state==BAMBU_CAM_ERROR)){
         visible=true;
-        strlcpy(message,"画面已暂停，正在重连…",message_size);
+        if(*state==BAMBU_CAM_CONNECTING || !message[0])
+            strlcpy(message,"画面已暂停，正在重连…",message_size);
+        else if(strstr(message,"401") || strstr(message,"403") || strstr(message,"认证")){
+            /* No automatic retries for refused credentials. */
+            visible=false;
+        }
     }
     if (!visible && *state == BAMBU_CAM_STREAMING) {
         strlcpy(message, preview.out_of_memory ? "相机内存不足" : (preview.sequence ? "JPEG 解码失败，请检查格式" : "等待相机画面"),

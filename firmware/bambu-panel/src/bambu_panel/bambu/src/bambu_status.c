@@ -248,6 +248,8 @@ void bambu_filament_reset(bambu_status_t *s)
 {
     bambu_filament_report_t *r=&s->filament;
     memset(r,0,sizeof(*r));
+    memset(&s->nozzles,0,sizeof(s->nozzles));
+    for(unsigned i=0;i<BB_NOZZLES;i++)s->nozzles.items[i].slot=BAMBU_SLOT_UNKNOWN;
     s->ams_tray_count=0;s->ams_installed=false;
     memset(s->ams_trays,0,sizeof(s->ams_trays));
     for(unsigned i=0;i<BAMBU_AMS_TRAYS;i++)
@@ -329,6 +331,165 @@ static bool merge_slot(cJSON *obj,const char *name,int16_t *dst,bool packed)
     return true;
 }
 
+/* BambuStudio DevCamera and MediaPlayCtrl. Missing keys are patches,
+ * never infer support from a model name or a default camera number. */
+static int camera_index(const bb_liveview_t *cam, unsigned id)
+{
+    for(unsigned i=0;i<cam->count;i++)if(cam->ids[i]==id)return (int)i;
+    return -1;
+}
+
+int bb_next_camera(const bb_liveview_t *cam)
+{
+    if(cam->count<2)return -1;
+    int at=cam->have_current?camera_index(cam,cam->current):-1;
+    return cam->ids[(at+1)%cam->count];
+}
+
+const char *bb_camera_wait(const bb_liveview_t *cam)
+{
+    if(cam->ready==BB_CAM_RELEASED)return "相机准备中，自动重连";
+    if(cam->ready==BB_CAM_ABSENT)return "打印机相机不可用";
+    if(cam->count>=2 && cam->have_current && camera_index(cam,cam->current)<0)
+        return "当前镜头不可用，请切换";
+    return NULL;
+}
+
+static bool merge_camera(bb_liveview_t *cam,cJSON *ip)
+{
+    bool changed=false;
+    int v;
+    cJSON *dev=field(ip,"ipcam_dev");
+    if(json_int(dev,&v) && v>=0 && v<=255){
+        cam->ready=v==1?BB_CAM_READY:v==2?BB_CAM_RELEASED:BB_CAM_ABSENT;
+        changed=true;
+    }
+    if(json_int(field(ip,"current_liveview"),&v) && v>=-1 && v<=255){
+        cam->have_current=v>=0;
+        cam->current=v<0?0:v;
+        changed=true;
+    }
+    cJSON *cams=field(ip,"support_liveview_cams"),*item;
+    if(cJSON_IsArray(cams)){
+        cam->count=0;
+        cJSON_ArrayForEach(item,cams){
+            if(json_int(item,&v) && v>=0 && v<=255 && camera_index(cam,v)<0)
+                cam->ids[cam->count++]=v;
+            if(cam->count==sizeof(cam->ids))break;
+        }
+        changed=true;
+    }
+    return changed;
+}
+
+static bool rgb24(const char *hex,uint32_t *rgb)
+{
+    if(!hex || (strlen(hex)!=6 && strlen(hex)!=8))return false;
+    uint32_t value=0;
+    for(unsigned i=0;i<6;i++){
+        unsigned char c=hex[i];
+        if(!isxdigit(c))return false;
+        value=(value<<4)+(isdigit(c)?c-'0':tolower(c)-'a'+10);
+    }
+    *rgb=value;
+    return true;
+}
+
+static int nozzle_id(unsigned index){return index<2?(int)index:(int)index+14;}
+
+static void merge_heat(bb_nozzle_t *n,cJSON *temp)
+{
+    if(!cJSON_IsNumber(temp) || temp->valuedouble<0 || temp->valuedouble>4294967295.0)return;
+    uint32_t packed=(uint32_t)temp->valuedouble;
+    n->temp=packed&65535;
+    n->target=packed>>16;
+    n->has_temp=n->temp<1000 && n->target<1000;
+}
+
+static void merge_spool(char color[9],char type[12],cJSON *tray)
+{
+    merge_color(color,tray);
+    cJSON *v=field(tray,"tray_type");
+    if(cJSON_IsString(v))snprintf(type,12,"%s",v->valuestring);
+}
+
+static bool merge_nozzles(bb_nozzles_t *all,cJSON *obj)
+{
+    bool changed=false;
+    cJSON *list=field(obj,"info"),*it;
+    if(cJSON_IsArray(list) && !cJSON_GetArraySize(list)){
+        memset(all,0,sizeof(*all));
+        changed=true;
+    }
+    cJSON *mask=field(obj,"exist");
+    if(cJSON_IsNumber(mask) && mask->valuedouble>=0 && mask->valuedouble<=4294967295.0){
+        all->exist=(uint32_t)mask->valuedouble;
+        all->have_exist=true;
+        for(unsigned i=0;i<BB_NOZZLES;i++)if(!(all->exist&(1u<<nozzle_id(i))))
+            all->items[i]=(bb_nozzle_t){.slot=BAMBU_SLOT_UNKNOWN};
+        changed=true;
+    }
+    if(!cJSON_IsArray(list))return changed;
+    cJSON_ArrayForEach(it,list){
+        int id;
+        if(!json_int(field(it,"id"),&id) || id<0 || (id>=2 && id<16) || id>=16+BB_NOZZLES-2)continue;
+        if(all->have_exist && !(all->exist&(1u<<id)))continue;
+        bb_nozzle_t *n=&all->items[id<2?id:id-14];
+        if(!n->seen)n->slot=BAMBU_SLOT_UNKNOWN;
+        n->seen=changed=true;
+        merge_slot(it,"snow",&n->slot,true);
+        cJSON *dia=field(it,"diameter"),*temp=field(it,"temp"),*color=field(it,"color_m");
+        if(dia){
+            double mm=cJSON_IsNumber(dia)?dia->valuedouble:cJSON_IsString(dia)?atof(dia->valuestring):0;
+            n->diameter_um=mm>0 && mm<=5?(uint16_t)(mm*1000+0.5):0;
+        }
+        merge_heat(n,temp);
+        if(color){
+            uint32_t rgb;
+            n->has_color=cJSON_IsString(color) && rgb24(color->valuestring,&rgb);
+            if(n->has_color){n->rgb[0]=rgb>>16;n->rgb[1]=rgb>>8;n->rgb[2]=rgb;}
+        }
+    }
+    return changed;
+}
+
+bool bb_nozzle_line(const bambu_status_t *s,unsigned i,char *line,size_t size,uint32_t *color)
+{
+    if(i>=BB_NOZZLES)return false;
+    const bb_nozzle_t *n=&s->nozzles.items[i];
+    const bambu_filament_report_t *f=&s->filament;
+    bool tool=i<2 && (f->tools_seen&(1u<<i));
+    if(s->nozzles.have_exist && !(s->nozzles.exist&(1u<<nozzle_id(i))))return false;
+    if(!n->seen && !tool && !s->nozzles.have_exist)return false;
+    bool active=i<2 && f->have_state && ((f->tool_state>>4)&15)==i;
+    int slot=n->slot;
+    if(tool && f->tool[i].now!=BAMBU_SLOT_UNKNOWN)slot=f->tool[i].now;
+    char name[24],heat[32]="",dia[22]="",feed[24]="--";
+    snprintf(name,sizeof(name),i<2?"喷嘴 %u":"喷嘴架 %u",i<2?i+1:i-1);
+    if(n->has_temp)snprintf(heat,sizeof(heat)," %u/%u°C",n->temp,n->target);
+    if(n->diameter_um)snprintf(dia,sizeof(dia)," %u.%02u mm",n->diameter_um/1000,(n->diameter_um%1000)/10);
+    const char *type="";
+    if(slot>=0 && slot<64){
+        snprintf(feed,sizeof(feed),"%c%d",'A'+slot/4,1+slot%4);
+        for(int k=0;k<BAMBU_AMS_TRAYS;k++){
+            const bambu_ams_tray_t *t=&s->ams_trays[k];
+            if(t->present && t->unit_id==slot/4 && t->slot_id==slot%4){type=t->type;break;}
+        }
+    }else if(slot>=128 && slot<=135){
+        snprintf(feed,sizeof(feed),"HT%d",slot-127);
+        type=f->ht_type[slot-128];
+    }else if(slot==254 || slot==255){
+        snprintf(feed,sizeof(feed),"外置%d",256-slot);
+        type=f->ext_type[255-slot];
+    }
+    else if(slot==BAMBU_SLOT_EMPTY)snprintf(feed,sizeof(feed),"空");
+    *color=UINT32_MAX;
+    if(!rgb24(slot_color(s,slot),color) && n->has_color && slot!=BAMBU_SLOT_EMPTY)
+        *color=((uint32_t)n->rgb[0]<<16)|(n->rgb[1]<<8)|n->rgb[2];
+    snprintf(line,size,"%s%s%s%s  %s %s",active?"使用中 ":"",name,dia,heat,feed,type);
+    return true;
+}
+
 bool bambu_merge_filament(bambu_status_t *s,cJSON *print)
 {
     bambu_filament_report_t *r=&s->filament;
@@ -337,6 +498,8 @@ bool bambu_merge_filament(bambu_status_t *s,cJSON *print)
     if(!cJSON_IsObject(ams))ams=print;
     bool changed=false;
     int n;
+    changed|=merge_nozzles(&s->nozzles,field(field(print,"device"),"nozzle"));
+    changed|=merge_camera(&s->camera,field(print,"ipcam"));
     bool was_stage=r->stage_change;
     bool has_stage=json_int(field(print,"stg_cur"),&n);
     if(has_stage){r->stage_change=n==4;changed=true;}
@@ -346,16 +509,19 @@ bool bambu_merge_filament(bambu_status_t *s,cJSON *print)
     changed|=merge_slot(ams,"tray_tar",&r->legacy_target,false);
     cJSON *virt=field(print,"vir_slot"),*it;
     if(cJSON_IsArray(virt)){
-        if(!cJSON_GetArraySize(virt))memset(r->ext_color,0,sizeof(r->ext_color));
+        if(!cJSON_GetArraySize(virt)){
+            memset(r->ext_color,0,sizeof(r->ext_color));
+            memset(r->ext_type,0,sizeof(r->ext_type));
+        }
         cJSON_ArrayForEach(it,virt){
             if(!json_int(field(it,"id"),&n) || n<0 || n>65535)continue;
             n=(n>>8)+(n&255);
-            if(n==255)merge_color(r->ext_color[0],it);
-            else if(n==254)merge_color(r->ext_color[1],it);
+            if(n==255)merge_spool(r->ext_color[0],r->ext_type[0],it);
+            else if(n==254)merge_spool(r->ext_color[1],r->ext_type[1],it);
         }
         changed=true;
     }else if(field(print,"vt_tray")){
-        merge_color(r->ext_color[0],field(print,"vt_tray"));changed=true;
+        merge_spool(r->ext_color[0],r->ext_type[0],field(print,"vt_tray"));changed=true;
     }
     /* DevMcTask + DevFilaSystem: slots are per subtask. Use a sequence
      * only when the printer supplied it, never invent a progress %. */
@@ -409,6 +575,7 @@ bool bambu_merge_filament(bambu_status_t *s,cJSON *print)
         int id;
         if(!json_int(field(it,"id"),&id) || id<0 || id>1)continue;
         r->tools_seen|=1u<<id;
+        merge_heat(&s->nozzles.items[id],field(it,"temp"));
         bambu_extruder_report_t *tool=&r->tool[id];
         changed|=merge_slot(it,"snow",&tool->now,true);
         changed|=merge_slot(it,"star",&tool->target,true);
@@ -451,6 +618,7 @@ static void merge_ams(cJSON *print,bambu_status_t *status,bool *changed)
     cJSON *units=field(ams,"ams");if(!cJSON_IsArray(units))return;
     if(!cJSON_GetArraySize(units)){
         memset(status->filament.ht_color,0,sizeof(status->filament.ht_color));
+        memset(status->filament.ht_type,0,sizeof(status->filament.ht_type));
         memset(status->ams_trays,0,sizeof(status->ams_trays));
         for(unsigned i=0;i<BAMBU_AMS_TRAYS;++i){status->ams_trays[i].unit_id=-1;status->ams_trays[i].slot_id=-1;status->ams_trays[i].remain_percent=-1;}
         status->ams_installed=false;status->ams_tray_count=0;*changed=true;return;
@@ -461,8 +629,10 @@ static void merge_ams(cJSON *print,bambu_status_t *status,bool *changed)
         int uid;if(!json_int(field(unit,"id"),&uid) || uid<0)continue;
         if(uid>=128 && uid<=135){
             cJSON *first=cJSON_GetArrayItem(field(unit,"tray"),0);
-            if(!first || !first->child || !first->child->next)status->filament.ht_color[uid-128][0]=0;
-            else merge_color(status->filament.ht_color[uid-128],first);
+            if(!first || !first->child || !first->child->next){
+                status->filament.ht_color[uid-128][0]=0;
+                status->filament.ht_type[uid-128][0]=0;
+            }else merge_spool(status->filament.ht_color[uid-128],status->filament.ht_type[uid-128],first);
             continue;
         }
         if(uid>15)continue;

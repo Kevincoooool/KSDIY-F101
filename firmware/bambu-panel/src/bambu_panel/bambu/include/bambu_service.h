@@ -49,6 +49,8 @@ typedef struct {
 void bambu_service_init(void);
 esp_err_t bambu_service_apply_lan(const bambu_lan_config_t *cfg);
 void bambu_service_stop(void);
+bool bambu_service_liveview(const char *serial, bb_liveview_t *out);
+esp_err_t bambu_service_switch_view(const char *serial, int target);
 void bambu_service_snapshot(bambu_svc_snapshot_t *out);
 /** 当前 LAN 连接参数（与 MQTT 相同；未配置时返回 ESP_ERR_NOT_FOUND） */
 esp_err_t bambu_service_copy_lan_config(bambu_lan_config_t *out);

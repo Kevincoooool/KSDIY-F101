@@ -7,6 +7,8 @@
 void bambu_preview_open(lv_obj_t *image, const bambu_lan_config_t *config);
 /* Same image, fed by Bambuddy snapshots (remote mode); interval_ms paces the refetch.
  * bambu_preview_update() then reports STREAMING with a frame, plus a message when it is stale. */
+bool bambu_preview_stalled(lv_obj_t *image, int target);
+void bambu_preview_open_target(lv_obj_t *image, unsigned interval_ms, int target);
 void bambu_preview_open_remote(lv_obj_t *image, unsigned interval_ms);
 /* LVGL context: release the camera while the display sleeps. */
 void bambu_preview_set_standby(bool standby);

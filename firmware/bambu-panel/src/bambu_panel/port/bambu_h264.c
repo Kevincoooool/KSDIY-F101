@@ -25,7 +25,7 @@ struct bb_video {
     bb_publish_fn publish;
     int64_t last;
     unsigned decoded,converted,published,empty;
-    bool thumbnail;
+    bool thumbnail, r8;
 
 };
 
@@ -67,7 +67,7 @@ static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
     info.bIsFramePackage=1;
     /* Leave room for LVGL, Wi-Fi and TLS on the 16 MiB target. Avoid a
        full resolution multi-reference DPB for large streams. */
-    v->thumbnail=info.nWidth>1280 || info.nHeight>720 || refs>2;
+    v->thumbnail=v->thumbnail || info.nWidth>1280 || info.nHeight>720 || refs>2;
     extern bool bb_snapshot_layout(bool);
     bb_error=3;
     if(!bb_snapshot_layout(v->thumbnail))return false;
@@ -84,7 +84,7 @@ static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
     cfg.nDisplayHoldingFrameBufferNum=(v->thumbnail || refs>=2)?0:1;
     cfg.bScaleDownEn=0;
     cfg.nHorizonScaleDownRatio=cfg.nVerticalScaleDownRatio=cfg.bScaleDownEn;
-    cfg.nVbvBufferSize=224*1024;
+    cfg.nVbvBufferSize=v->r8 ? 260*1024 : 224*1024;
     bb_sessions++;bb_width=info.nWidth;bb_height=info.nHeight;bb_keys=v->thumbnail;
     v->dec=CreateVideoDecoder();
     printf("[X2D] H264 %dx%d refs=%u keyframes=%d\n",info.nWidth,info.nHeight,refs,v->thumbnail);
@@ -193,4 +193,30 @@ int bb_video_input(void *ctx,const uint8_t *au,size_t n,bool idr)
     }
     bb_error=v->empty>(v->thumbnail?3u:45u)?9:0;
     return bb_error?-1:0;
+}
+
+#include "panel_rtsp.h"
+static int r8_rx(void *t,void *p,size_t n){return esp_tls_conn_read(t,p,n);}
+static int r8_tx(void *t,const void *p,size_t n){return esp_tls_conn_write(t,p,n);}
+static uint32_t r8_clock(void){return esp_timer_get_time()/1000;}
+static bool r8_idr(void *v,uint8_t *au,size_t n){return bb_video_input(v,au,n,true)==0;}
+const char *bb_r8_run(esp_tls_t *tls,const char *ip,const char *code,bb_publish_fn publish)
+{
+    bb_video_t *v=bb_video_create(publish);
+    if(!v)return "相机内存不足";
+    v->r8=true; v->thumbnail=true;
+    extern void *bb_font_scratch(void);
+    uint8_t *bank=bb_font_scratch();
+    _Static_assert(AU_MAX<=284084, "RTSP staging overflow");
+    panel_io io={tls,r8_rx,r8_tx,r8_clock,v,r8_idr,true,bank?bank+1433600:NULL};
+    int rc=panel_stream(&io,ip,code);
+    bb_video_destroy(v);
+    if(rc==401)return "相机认证失败 401-R8";
+    if(rc==403)return "相机拒绝 403-R8";
+    if(rc==-8)return "相机内存不足";
+    if(rc==-7)return "视频解码失败";
+    if(rc==-9)return "相机画面超时，正在重连";
+    if(rc==-2)return "相机视频格式不支持";
+    if(rc==-3 || rc==-4)return "相机会话建立失败";
+    return "相机流中断";
 }

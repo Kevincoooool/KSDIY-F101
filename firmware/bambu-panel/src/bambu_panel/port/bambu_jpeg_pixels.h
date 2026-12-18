@@ -24,6 +24,23 @@ static inline void jpeg_mb32_scale(uint16_t *out,uint32_t dw,uint32_t dh,
                                    const uint8_t *y,const uint8_t *uv,
                                    uint32_t stride,uint32_t width,uint32_t height)
 {
+    /* 1080p previews sample every fourth pixel. Eight output pixels
+     * fit in one MB32 row, including the partial tile of a 1680px frame. */
+    if (width == dw*4 && height == dh*4) {
+        for (uint32_t row=0; row<dh; row++) {
+            const uint8_t *yp=y+(size_t)(row/8)*stride*32+(row%8)*128;
+            const uint8_t *cp=uv+(size_t)(row/16)*stride*32+(row%16)*64;
+            for (uint32_t col=0; col<dw; col+=8) {
+                size_t tile=(col/8)*1024;
+                uint32_t n=dw-col < 8 ? dw-col : 8;
+                for (uint32_t x=0; x<n; x++) {
+                    size_t off=tile+x*4;
+                    *out++=jpeg_rgb565(yp[off],cp[off],cp[off+1]);
+                }
+            }
+        }
+        return;
+    }
     for(uint32_t row=0;row<dh;++row){
         uint32_t sy=(uint64_t)row*height/dh;
         for(uint32_t col=0;col<dw;++col)

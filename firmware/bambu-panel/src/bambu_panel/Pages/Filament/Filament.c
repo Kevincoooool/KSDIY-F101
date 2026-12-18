@@ -10,6 +10,7 @@
 #include "i18n.h"
 #include "ui_bambu.h"
 #include "ui_screen.h"
+#include "ui_modal.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -25,6 +26,8 @@ typedef struct {
     ui_bambu_ams_col_t slots[4];
     int selected_slot;
     lv_obj_t *unit_select,*load_btn,*unload_btn;
+    lv_obj_t *nozzle_btn,*nozzle_card;
+    lv_obj_t *lines[BB_NOZZLES],*dots[BB_NOZZLES];
     int unit_ids[BAMBU_AMS_UNITS],unit_count,selected_unit;
     lv_timer_t *timer;
 } filament_ui_t;
@@ -178,6 +181,68 @@ static void on_slot_click(lv_event_t *e)
     update_detail_from((int)(intptr_t)lv_event_get_user_data(e),&snap,local);
 }
 
+static void nozzle_close(lv_obj_t *card,void *arg)
+{
+    (void)card;(void)arg;
+    s_fil.nozzle_card=NULL;
+    memset(s_fil.lines,0,sizeof(s_fil.lines));
+    memset(s_fil.dots,0,sizeof(s_fil.dots));
+}
+
+static void refresh_nozzles(const bambu_status_t *s)
+{
+    unsigned count=0;
+    char line[112];
+    uint32_t color;
+    for(unsigned i=0;i<BB_NOZZLES;i++){
+        bool present=bb_nozzle_line(s,i,line,sizeof(line),&color);
+        if(present)count++;
+        if(!s_fil.nozzle_card)continue;
+        if(present && !s_fil.lines[i]){
+            lv_obj_t *row=ui_create_row(s_fil.nozzle_card);
+            lv_obj_t *dot=s_fil.dots[i]=lv_obj_create(row);
+            lv_obj_remove_style_all(dot);
+            lv_obj_set_size(dot,18,18);
+            lv_obj_set_style_radius(dot,LV_RADIUS_CIRCLE,0);
+            lv_obj_set_style_border_width(dot,1,0);
+            lv_obj_set_style_border_color(dot,UI_COLOR_TEXT_SEC,0);
+            s_fil.lines[i]=ui_create_label(row,"",UI_FONT_CAPTION,UI_COLOR_TEXT);
+            lv_obj_set_flex_grow(s_fil.lines[i],1);
+            lv_label_set_long_mode(s_fil.lines[i],LV_LABEL_LONG_WRAP);
+        }
+        if(!s_fil.lines[i])continue;
+        lv_obj_set_flag(lv_obj_get_parent(s_fil.lines[i]),LV_OBJ_FLAG_HIDDEN,!present);
+        if(!present)continue;
+        ui_bambu_update_label(s_fil.lines[i],line);
+        lv_obj_set_style_bg_opa(s_fil.dots[i],color==UINT32_MAX?LV_OPA_TRANSP:LV_OPA_COVER,0);
+        if(color!=UINT32_MAX)lv_obj_set_style_bg_color(s_fil.dots[i],lv_color_hex(color),0);
+    }
+    lv_obj_set_flag(s_fil.nozzle_btn,LV_OBJ_FLAG_HIDDEN,!count);
+    if(count){
+        snprintf(line,sizeof(line),"%s · %u",tr("喷嘴"),count);
+        ui_bambu_update_label(lv_obj_get_child(s_fil.nozzle_btn,0),line);
+    }else if(s_fil.nozzle_card)ui_modal_close(s_fil.nozzle_card);
+}
+
+static void build_nozzles(lv_obj_t *card,void *arg)
+{
+    (void)arg;
+    ui_create_section_title_bind(card,"喷嘴与耗材");
+    s_fil.nozzle_card=card;
+}
+
+static void on_nozzles(lv_event_t *e)
+{
+    (void)e;
+    if(s_fil.nozzle_card)return;
+    ui_modal_builder_t b={.build=build_nozzles,.on_close=nozzle_close,
+        .width=ui_screen_is_landscape()?560:420,.close_on_outside=true};
+    ui_modal_open(&b);
+    bambu_svc_snapshot_t snap;
+    filament_snapshot(&snap);
+    refresh_nozzles(&snap.printer);
+}
+
 static void refresh_slots(void)
 {
     bambu_svc_snapshot_t snap;
@@ -186,6 +251,7 @@ static void refresh_slots(void)
     bambu_filament_view_t view={0};
     if(snap.connected)bambu_filament_view(p,&view);
     ui_change_update(&s_fil.change,&view);
+    refresh_nozzles(p);
     if(view.busy)lv_obj_add_flag(s_fil.empty_ams,LV_OBJ_FLAG_HIDDEN);
     else lv_obj_remove_flag(s_fil.empty_ams,LV_OBJ_FLAG_HIDDEN);
     int ids[BAMBU_AMS_UNITS],count=0;
@@ -255,7 +321,9 @@ static lv_obj_t *filament_create(lv_obj_t *parent, void *user_data)
     s_fil.empty_ams=ui_create_label(content,"",UI_FONT_CAPTION,UI_COLOR_TEXT_SEC);
     lv_obj_set_width(s_fil.empty_ams, LV_PCT(100));
     lv_label_set_long_mode(s_fil.empty_ams, LV_LABEL_LONG_WRAP);
-    s_fil.unit_select=lv_dropdown_create(content);lv_dropdown_set_options(s_fil.unit_select,tr("未安装 AMS"));
+    lv_obj_t *selectors=ui_create_row(content);
+    s_fil.nozzle_btn=ui_create_btn_bind(selectors,"喷嘴",130,40,UI_BTN_SUBTLE,on_nozzles,NULL);
+    s_fil.unit_select=lv_dropdown_create(selectors);lv_dropdown_set_options(s_fil.unit_select,tr("未安装 AMS"));
     lv_obj_set_width(s_fil.unit_select,180);
     ui_style_dropdown(s_fil.unit_select);
     lv_obj_add_event_cb(s_fil.unit_select,on_unit_changed,LV_EVENT_VALUE_CHANGED,NULL);
@@ -371,6 +439,7 @@ static lv_obj_t *filament_create(lv_obj_t *parent, void *user_data)
 static void filament_on_pause(void *user_data)
 {
     (void)user_data;
+    if(s_fil.nozzle_card)ui_modal_close(s_fil.nozzle_card);
     bambu_scroll_pause(s_fil.root);
     if (s_fil.timer) lv_timer_pause(s_fil.timer);
 }

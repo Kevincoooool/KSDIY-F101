@@ -1,5 +1,7 @@
 /* 远程打印（Bambuddy）：状态与控制、文件库 / 打印记录 / 队列、下发打印，以及服务器设置页。 */
 #include "Remote.h"
+#include "bb_pair.h"
+#include "data_bridge.h"
 #include "Farm.h"
 
 #include "bambu_cover_png.h"
@@ -71,10 +73,56 @@ void remote_confirm_stop(void)
 /* ════════════════════ Bambuddy 设置页 ════════════════════ */
 
 static struct {
-    lv_obj_t *url, *key, *connect, *forget, *message, *account, *printer, *open, *status_card;
+    lv_obj_t *url, *key, *eye, *connect, *forget, *message, *account, *printer, *open, *status_card;
     lv_timer_t *timer;
+    lv_obj_t *import_status;
+    int tf;
+    uint32_t start;
     unsigned printers_revision;
 } setup;
+
+static void pair_end(void *arg)
+{
+    (void)arg;
+    bb_pair_stop();
+    if(setup.import_status)visible(setup.import_status,false);
+}
+static void on_import(lv_event_t *e)
+{
+    ui_keyboard_hide();
+    int tf=lv_event_get_user_data(e)!=NULL;
+    if(!bb_pair_begin(tf)){
+        ui_toast(tr("请稍后再试"),UI_TOAST_INFO);return;
+    }
+    setup.tf=tf;
+    setup.start=lv_tick_get();
+    label_text(setup.import_status,tr("正在生成配对文件…"));
+    visible(setup.import_status,true);
+}
+static void pair_poll(void)
+{
+    bb_pair_value v;
+    int rc=bb_pair_get(&v);
+    if(rc==2){
+        unsigned seconds=lv_tick_elaps(setup.start)/1000;
+        lv_label_set_text_fmt(setup.import_status,"%s  %u s",tr(setup.tf?
+            "配对文件已写入 TF 卡。用电脑工具填写后插回卡":
+            "请连接 USB 数据线，打开电脑端 Bambuddy 导入工具"),seconds<180?180-seconds:0);
+    }else if(rc<0){
+        label_text(setup.import_status,tr("导入已结束，请检查连接后重试"));
+    }else if(rc==3){
+        ui_keyboard_hide();
+        lv_textarea_set_password_mode(setup.key,true);
+        lv_label_set_text(lv_obj_get_child(setup.eye,0),LV_SYMBOL_EYE_OPEN);
+        lv_textarea_set_text(setup.url,v.url);
+        lv_textarea_set_text(setup.key,v.key);
+        volatile char *p=v.key;
+        for(size_t i=0;i<sizeof v.key;i++)p[i]=0;
+        label_text(setup.import_status,tr("已填入，请核对地址，再点连接并保存"));
+        lv_obj_scroll_to_view(setup.connect,LV_ANIM_OFF);
+        ui_toast(tr("请核对地址，再点连接并保存"),UI_TOAST_INFO);
+    }
+}
 
 static void on_connect(lv_event_t *e)
 {
@@ -84,6 +132,11 @@ static void on_connect(lv_event_t *e)
     if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) {
         ui_toast(tr("地址需以 http:// 或 https:// 开头"), UI_TOAST_ERROR);
         return;
+    }
+    bambuddy_view_t saved;
+    bambuddy_snapshot(&saved);
+    if (!*lv_textarea_get_text(setup.key) && (!saved.configured || strcmp(url,saved.url))) {
+        ui_toast(tr("请填写新地址的 API Key"),UI_TOAST_ERROR);return;
     }
     if (!bambuddy_configure(url, lv_textarea_get_text(setup.key)))
         ui_toast(tr("请填写服务器地址和 API Key"), UI_TOAST_ERROR);
@@ -121,6 +174,7 @@ static void on_eye(lv_event_t *e)
 
 static void setup_update(lv_timer_t *t)
 {
+    pair_poll();
     (void)t;
     bambuddy_view_t v;
     bambuddy_snapshot(&v);
@@ -187,6 +241,12 @@ static lv_obj_t *setup_create(lv_obj_t *parent, void *arg)
     lv_obj_add_flag(content, LV_OBJ_FLAG_SCROLLABLE);
     ui_create_page_header_bind(content, "Bambuddy", tr("公网控制与下发打印"), pm_back_cb);
 
+    lv_obj_t *imports = ui_create_row(content);
+    ui_create_btn_bind(imports,"从电脑导入",0,ui_land_btn_h(),UI_BTN_FILLED,on_import,NULL);
+    ui_create_btn_bind(imports,"TF 卡导入",0,ui_land_btn_h(),UI_BTN_OUTLINE,on_import,(void *)1);
+    setup.import_status=ui_create_label(content,"",UI_FONT_CAPTION,UI_COLOR_TEXT_SEC);
+    lv_obj_set_width(setup.import_status,LV_PCT(100));
+    visible(setup.import_status,false);
     lv_obj_t *intro = ui_create_card(content);
     lv_obj_t *about = ui_create_label_bind(intro,
         "Bambuddy 是自建的拓竹打印管理服务。打印机开启局域网开发者模式并加入 Bambuddy 后，"
@@ -208,7 +268,7 @@ static lv_obj_t *setup_create(lv_obj_t *parent, void *arg)
     lv_textarea_set_password_mode(setup.key, true);
     ui_style_textarea_field(setup.key);
     ui_keyboard_bind(setup.key);
-    ui_create_btn(key_row, LV_SYMBOL_EYE_OPEN, ui_land_input_h(), ui_land_input_h(), UI_BTN_OUTLINE, on_eye, setup.key);
+    setup.eye = ui_create_btn(key_row, LV_SYMBOL_EYE_OPEN, ui_land_input_h(), ui_land_input_h(), UI_BTN_OUTLINE, on_eye, setup.key);
     lv_obj_t *key_hint = ui_create_label_bind(form,
         "在 Bambuddy 的「设置 > API Keys」创建，勾选读取状态、控制打印机和管理队列。",
         UI_FONT_CAPTION, UI_COLOR_TEXT_SEC);
@@ -245,6 +305,7 @@ static void setup_destroy(void *arg)
 {
     (void)arg;
     ui_keyboard_hide();
+    pair_end(NULL);
     if (setup.timer) lv_timer_delete(setup.timer);
     memset(&setup, 0, sizeof(setup));
 }
@@ -255,6 +316,7 @@ const page_t page_bambuddy = {
     .name = "Bambuddy",
     .create = setup_create,
     .destroy = setup_destroy,
+    .on_pause = pair_end,
     .on_language = setup_language,
 };
 

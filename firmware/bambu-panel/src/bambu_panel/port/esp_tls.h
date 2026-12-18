@@ -28,6 +28,8 @@ typedef struct {
     unsigned char first_record[7];
     size_t record_used;
     bool tcp_connected;
+    bool connect_attempted;
+    int connect_error;
     bool clock_invalid;
     int last_error;
     int timeout_ms;

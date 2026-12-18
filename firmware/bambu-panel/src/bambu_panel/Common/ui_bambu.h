@@ -33,6 +33,7 @@ bool ui_bambu_media_is_resolving(void);
 void ui_bambu_retry_media(void);
 /* Checks the current synchronized LAN device against an explicitly selected serial. */
 bool ui_bambu_lan_matches(const char *serial, const bambu_svc_snapshot_t *snap);
+bool ui_bambu_selected_matches(const char *serial);
 bool ui_bambu_copy_media_config(const char *cloud_serial, bambu_lan_config_t *out);
 
 void ui_bambu_update_label(lv_obj_t *label, const char *text);

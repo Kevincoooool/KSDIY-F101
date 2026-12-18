@@ -154,10 +154,15 @@ bool bambuddy_refresh(void);
  * interval_ms after the previous frame while a page keeps calling this. A page that stops
  * calling for a few seconds stops the fetches; 0 stops at once and frees the frame. */
 void bambuddy_camera_watch(unsigned interval_ms);
+/* An explicit target controls only this preview, never printer commands. */
+int bambuddy_camera_match(const char *serial);
+void bambuddy_camera_target(unsigned interval_ms, int target);
 /* message: why there is no picture, or why the shown frame is stale ("" when fresh). */
 bambuddy_cam_t bambuddy_camera_status(char *message, size_t cap);
-/* Same contract as bambu_camera_read_frame(): a short buffer gets the needed size in *len. */
-bool bambuddy_camera_read_frame(uint8_t *jpeg, size_t capacity, size_t *len, uint32_t *seq);
+/* Exchange malloc-owned buffers. No network thread may write the UI snapshot. */
+bool bambuddy_camera_read_frame(uint8_t *,size_t,size_t *,uint32_t *);
+bool bambuddy_camera_take(uint8_t **jpeg, size_t *capacity, size_t *len, uint32_t *seq);
+void bambuddy_camera_diagnostics(const char *model);
 
 /* Multi-printer wall. While a page keeps calling this (a lease, like the camera's), the
  * worker reads every printer's status in turn: each about every 5 s, slower past 8. */

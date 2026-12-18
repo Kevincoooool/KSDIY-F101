@@ -70,6 +70,7 @@ bool bambu_cloud_sign_out(void);
 bool bambu_cloud_media_credentials(const char *serial, bambu_lan_config_t *out);
 bool bambu_cloud_set_media(const bambu_lan_config_t *cfg);
 bool bambu_cloud_copy_media(bambu_lan_config_t *out);
+bool bambu_cloud_liveview(const char *serial, bb_liveview_t *out);
 void bambu_cloud_selected_snapshot(bambu_cloud_view_t *out, bambu_cloud_device_t *selected);
 void bambu_cloud_snapshot(bambu_cloud_view_t *out,
                           bambu_cloud_device_t devices[BAMBU_CLOUD_DEVICE_MAX]);

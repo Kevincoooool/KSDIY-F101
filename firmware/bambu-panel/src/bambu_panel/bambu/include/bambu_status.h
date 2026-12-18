@@ -55,6 +55,7 @@ typedef struct {
     uint8_t sequence[20], count;
     char ext_color[2][9];
     char ht_color[8][9];
+    char ext_type[2][12],ht_type[8][12];
 } bambu_filament_report_t;
 
 typedef struct {
@@ -64,7 +65,34 @@ typedef struct {
     char color[2][9];
 } bambu_filament_view_t;
 
+enum { BB_CAM_UNKNOWN, BB_CAM_READY, BB_CAM_RELEASED, BB_CAM_ABSENT };
 typedef struct {
+    uint8_t ready, count, ids[8], current;
+    bool have_current;
+} bb_liveview_t;
+
+int bb_next_camera(const bb_liveview_t *cam);
+const char *bb_camera_wait(const bb_liveview_t *cam);
+
+/* 0/1 are installed tools, 0x10..0x17 are rack positions.
+ * The rack is independent of the two physical extruders. */
+#define BB_NOZZLES 10
+typedef struct {
+    int16_t slot;
+    uint16_t temp, target, diameter_um;
+    uint8_t rgb[3];
+    bool seen, has_temp, has_color;
+} bb_nozzle_t;
+
+typedef struct {
+    uint32_t exist;
+    bool have_exist;
+    bb_nozzle_t items[BB_NOZZLES];
+} bb_nozzles_t;
+
+typedef struct {
+    bb_liveview_t camera;
+    bb_nozzles_t nozzles;
     bool has_data;
     bambu_print_state_t state;
     float nozzle_temp;
@@ -106,6 +134,8 @@ typedef struct {
     bool cap_mqtt_bed_temp;   /* fun bit 39 → set_bed_temp */
 } bambu_status_t;
 
+bool bb_nozzle_line(const bambu_status_t *s, unsigned index, char *line, size_t size,
+                    uint32_t *color);
 void bambu_filament_reset(bambu_status_t *s);
 void bambu_filament_view(const bambu_status_t *s, bambu_filament_view_t *view);
 struct cJSON;

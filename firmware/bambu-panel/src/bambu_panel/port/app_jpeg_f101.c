@@ -16,7 +16,7 @@ size_t rgb_width,rgb_height;
 static StaticSemaphore_t s_mutex_storage;
 static SemaphoreHandle_t s_mutex;
 static bool s_hw_ready,s_video_active;
-static bool s_a1_rx, s_a1_pinned;
+static bool s_a1_rx, s_a1_pinned, s_remote_pinned;
 static uint8_t *s_yuv, *s_input;
 static uint8_t *s_camera_workspace;
 
@@ -147,7 +147,7 @@ uint8_t *bb_a1_claim_rx(size_t limit)
         return NULL;
     xSemaphoreTake(s_mutex,portMAX_DELAY);
     uint8_t *rx = NULL;
-    if (!s_video_active && !s_a1_rx) {
+    if (!s_video_active && !s_a1_rx && !s_remote_pinned) {
         s_a1_rx = true;
         rx = limit > A1_FRAME_BYTES ? bb_font_scratch() : s_camera_workspace + A1_RX_OFFSET;
     }
@@ -173,6 +173,29 @@ uint8_t *bb_a1_pin_snapshot(size_t limit)
     }
     xSemaphoreGive(s_mutex);
     return slot;
+}
+
+/* Bambuddy publishes a complete JPEG under its own lock. Copy it
+ * directly into the idle decoder input, never a second heap block. */
+uint8_t *bb_remote_pin_snapshot(size_t limit)
+{
+    if (limit > JPEG_MAX_INPUT || !s_camera_workspace || app_jpeg_dec_init()!=ESP_OK)
+        return NULL;
+    xSemaphoreTake(s_mutex,portMAX_DELAY);
+    uint8_t *slot = NULL;
+    if (!s_video_active && !s_a1_rx && !s_a1_pinned && !s_remote_pinned) {
+        s_remote_pinned = true;
+        slot = jpeg_input_slot();
+    }
+    xSemaphoreGive(s_mutex);
+    return slot;
+}
+
+void bb_remote_unpin_snapshot(void)
+{
+    xSemaphoreTake(s_mutex,portMAX_DELAY);
+    s_remote_pinned = false;
+    xSemaphoreGive(s_mutex);
 }
 
 void bb_a1_unpin_snapshot(void)
@@ -238,7 +261,7 @@ static void *snapshot_get(unsigned size)
     for(int i=0;i<2;i++){
         /* Keep room for two 522240-byte motion buffers in font scratch;
          * VBV + 1080p MB32 + the third motion buffer fit in the main bank. */
-        bool small=(need<=1433600 && size!=VBV_BYTES) != (i!=0);
+        bool small=(need<=1433600 && size!=VBV_BYTES && size!=260*1024) != (i!=0);
         uintptr_t begin=(uintptr_t)(small?bb_font_scratch():s_camera_workspace);
         uintptr_t end=begin+(small?1433600:VIDEO_RESERVE);
         if(!begin) continue;
@@ -348,7 +371,7 @@ bool bb_claim_video(void)
     xSemaphoreTake(s_mutex,portMAX_DELAY);
     /* LVGL must detach the last preview and deinit JPEG before its RGB
      * slot can be reused as H.264 scratch, even for an implicit profile. */
-    if (s_video_active || s_a1_rx || s_a1_pinned || (s_output && s_output == jpeg_rgb_slot())) {
+    if (s_video_active || s_a1_rx || s_a1_pinned || s_remote_pinned || (s_output && s_output == jpeg_rgb_slot())) {
         xSemaphoreGive(s_mutex);
         return false;
     }
@@ -404,6 +427,7 @@ esp_err_t app_jpeg_dec_process_to(const uint8_t *input,size_t len,uint32_t max_w
     if(app_jpeg_dec_init()!=ESP_OK)return ESP_ERR_NO_MEM;
     xSemaphoreTake(s_mutex,portMAX_DELAY);
     if (s_video_active || (s_a1_rx && len > bb_a1_frame_limit()) ||
+        (s_remote_pinned && input != jpeg_input_slot()) ||
         (s_a1_pinned && (!s_a1_rx || input != jpeg_input_slot()))) {
         xSemaphoreGive(s_mutex);
         return ESP_ERR_INVALID_STATE;
