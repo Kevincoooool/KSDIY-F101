@@ -294,6 +294,9 @@ void bambu_preview_open(lv_obj_t *image, const bambu_lan_config_t *config)
     }
     const char *wait=bb_camera_wait(&cam);
     int lens=cam.have_current && cam.count>=2?cam.current:-1;
+    /* MQTT lens confirmation can race the in-band SPS change. */
+    if(same && config && config->model==BAMBU_MODEL_H3C && !wait && !preview.waiting_camera)
+        preview.lens=lens;
     if(same && preview.lens==lens && !!preview.waiting_camera==!!wait){
         preview.camera_poll=lv_tick_get();
         preview.waiting_camera=wait;
@@ -452,6 +455,11 @@ static void read_frame(frame_reader_t reader, size_t limit)
         d->data=snapshot+8;
         ++bb_bound;
         d->data_size=length-8;
+        if(snapshot==rgb_ui && preview.config.model==BAMBU_MODEL_H3C){
+            /* Both rotated pages must pick up the complete new camera canvas. */
+            extern void sunxifb_canvas_changed(const lv_area_t *) __attribute__((weak));
+            if(sunxifb_canvas_changed)sunxifb_canvas_changed(NULL);
+        }
         lv_image_set_src(preview.image,d);
         lv_obj_invalidate(preview.image);
         return;

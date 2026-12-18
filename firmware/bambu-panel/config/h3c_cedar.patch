@@ -1,0 +1,149 @@
+--- a/lichee/rtos-components/aw/multimedia/libcedarc/vdecoder/fbm.c
++++ b/lichee/rtos-components/aw/multimedia/libcedarc/vdecoder/fbm.c
+@@ -463,6 +463,8 @@
+     return (i < pFbm->nMaxFrameNum) ? i : 0xff;
+ }
+ 
++extern unsigned panel_tile_capacity(const void *ops);
++extern void *panel_tile_buffer(const void *ops, unsigned bytes);
+ Fbm* FbmCreateBuffer(FbmCreateInfo* pFbmCreateInfo, VideoFbmInfo* pFbmInfo)
+ {
+     Fbm*       p;
+@@ -506,6 +508,16 @@
+     p->bShowLogFlag = 1;
+ #endif
+ 
++    if (panel_tile_capacity(pFbmCreateInfo->memops)) {
++        if (!pFbmCreateInfo->bThumbnailMode || nWidth<=0 || nWidth>1920 ||
++            nHeight<=0 || (nHeight>1088 && !(nWidth==1632 && nHeight<=1248)) || pFbmCreateInfo->bGpuBufValid ||
++            pFbmCreateInfo->b10BitStreamFlag || pFbmCreateInfo->nFrameNum<=0) {
++            free(p);
++            return NULL;
++        }
++        pFbmCreateInfo->ePixelFormat=PIXEL_FORMAT_YUV_MB32_420;
++        printf("[rtsp] tiled %dx%d slots=%d\n",nWidth,nHeight,pFbmCreateInfo->nFrameNum);
++    }
+     p->memops               = pFbmCreateInfo->memops;
+     p->nMaxFrameNum         = pFbmCreateInfo->nFrameNum;
+     p->sVeops               = pFbmCreateInfo->veOpsS;
+@@ -591,7 +603,7 @@
+             pFbmCreateInfo->nBufferType==BUF_TYPE_ONLY_REFERENCE)
+         {
+ #ifdef CONFIG_ARCH_SUN252IW2
+-			if (!pFbmCreateInfo->bThumbnailMode || i==0 || i==1)
++			if (!pFbmCreateInfo->bThumbnailMode || i==0 || (i==1 && !panel_tile_capacity(p->memops)))
+ #else
+ 			if (!pFbmCreateInfo->bThumbnailMode || i==0)
+ #endif
+@@ -604,6 +616,10 @@
+             else
+             {
+                 //* thumbnail mode, other pictures share picture buffer with the first one.
++                if (panel_tile_capacity(p->memops)) {
++                    pFrameNode->vpicture = p->pFrames[0].vpicture;
++                    pFrameNode->vpicture.nID = i;
++                }
+                 pFrameNode->vpicture.pData0 = p->pFrames[0].vpicture.pData0;
+                 pFrameNode->vpicture.pData1 = p->pFrames[0].vpicture.pData1;
+                 pFrameNode->vpicture.pData2 = p->pFrames[0].vpicture.pData2;
+@@ -818,7 +834,7 @@
+ #ifdef CONFIG_ARCH_SUN252IW2
+             //* sun252iw2 allocates independent buffers for frame 0 and 1.
+             FbmFreePictureBuffer(pFbm, &pFbm->pFrames[0].vpicture);
+-            if(pFbm->nMaxFrameNum > 1)
++            if(pFbm->nMaxFrameNum > 1 && !panel_tile_capacity(pFbm->memops))
+                 FbmFreePictureBuffer(pFbm, &pFbm->pFrames[1].vpicture);
+ #else
+             FbmFreePictureBuffer(pFbm, &pFbm->pFrames[0].vpicture);
+@@ -1024,7 +1040,7 @@
+ #if defined(CONFIG_BOARD_F101S4) && defined(CONFIG_APP_MP4_PLAYER)
+     pVPicture->bOutputMB32Format = mp4_async_tile_policy?1:0;
+ #else
+-    pVPicture->bOutputMB32Format = 0;
++    pVPicture->bOutputMB32Format = panel_tile_capacity(pFbm->memops) != 0;
+ #endif
+ #endif
+     //*the buffer was share before and in valid pic queue
+@@ -1202,7 +1218,7 @@
+ #if defined(CONFIG_BOARD_F101S4) && defined(CONFIG_APP_MP4_PLAYER)
+     pVPicture->bOutputMB32Format = mp4_async_tile_policy?1:0;
+ #else
+-    pVPicture->bOutputMB32Format = 0;
++    pVPicture->bOutputMB32Format = panel_tile_capacity(pFbm->memops) != 0;
+ #endif
+ #endif
+ 
+@@ -2116,7 +2132,9 @@
+             else
+ 				nMemSizeC = nLineStride*nHeight32Align;
+ 
+-			pMem = (char *)CdcMemPalloc(pFbm->memops, nMemSizeY+2*nMemSizeC,
++			pMem = panel_tile_capacity(pFbm->memops) ?
++                panel_tile_buffer(pFbm->memops, nMemSizeY+2*nMemSizeC) :
++                (char *)CdcMemPalloc(pFbm->memops, nMemSizeY+2*nMemSizeC,
+                 pFbm->sVeops, pFbm->pVeOpsSelf);
+             #endif
+ 
+@@ -2181,7 +2199,7 @@
+ 
+ int FbmFreePictureBuffer(Fbm* pFbm, VideoPicture* pPicture)
+ {
+-    if(pPicture->pData0 != NULL)
++    if(pPicture->pData0 != NULL && pPicture->pData0 != panel_tile_buffer(pFbm->memops,0))
+     {
+         CdcMemPfree(pFbm->memops, pPicture->pData0, pFbm->sVeops,
+             pFbm->pVeOpsSelf);
+--- a/lichee/rtos-components/aw/multimedia/libcedarc/vdecoder/vdecoder.c
++++ b/lichee/rtos-components/aw/multimedia/libcedarc/vdecoder/vdecoder.c
+@@ -54,6 +54,7 @@
+ #include <fcntl.h>
+ 
+ #include "cedarc_osal.h"
++extern unsigned panel_tile_capacity(const void *ops);
+ 
+ #ifdef __ANDROID__
+ #include <cutils/properties.h>
+@@ -451,7 +452,13 @@
+ 
+     if(pVconfig->bSecureosEn == 1)
+         pVconfig->memops = SecureMemAdapterGetOpsS();
+-    else
++    else if (pVconfig->bThumbnailMode &&
++             pVideoInfo->eCodecFormat == VIDEO_CODEC_FORMAT_H264 &&
++             panel_tile_capacity(pVconfig->memops)) {
++        /* The panel owns this adapter until DestroyVideoDecoder returns.
++         * Replacing it here would send the FBM back to the general heap. */
++        printf("[R7] RTSP reserved DMA=%u\n", panel_tile_capacity(pVconfig->memops));
++    } else
+         pVconfig->memops = MemAdapterGetOpsS();
+ 
+     p->memops = pVconfig->memops;
+@@ -536,6 +543,19 @@
+     //* create stream buffer.
+     nStreamBufferSize = DecideStreamBufferSize(p);
+     u32 minfreesize = cedarc_osal_get_total_mem_size();
++    const unsigned tile = panel_tile_capacity(p->vconfig.memops);
++    if (tile) {
++        if (!p->vconfig.bThumbnailMode || p->vconfig.bScaleDownEn ||
++            p->videoStreamInfo.eCodecFormat != VIDEO_CODEC_FORMAT_H264 ||
++            p->vconfig.nVbvBufferSize <= 0 ||
++            (unsigned)p->vconfig.nVbvBufferSize >= 2u * tile) return -1;
++        nStreamBufferSize = p->vconfig.nVbvBufferSize;
++        /* Two logical IDR slots share one reserved, synchronously consumed
++         * tile surface. Neither slot is allocated from the general heap. */
++        minfreesize += 2u * tile;
++        printf("[rtsp] R5 tile=%u vbv=%u heap=%u\n",tile,nStreamBufferSize,
++               (unsigned)cedarc_osal_get_total_mem_size());
++    }
+ 
+     p->vconfig.nMaxMemoryAvailable = (p->reserved_mem == 0) ? (minfreesize - nStreamBufferSize): (p->reserved_mem - nStreamBufferSize);
+     logi("nMaxMemoryAvailable %d nStreamBufferSize:%d", p->vconfig.nMaxMemoryAvailable, nStreamBufferSize);
+@@ -1070,7 +1090,7 @@
+         }
+         if (pFbm != NULL) {
+             nEmptyNum = FbmEmptyBufferNum(pFbm);
+-            if (nEmptyNum < 2) {
++            if (nEmptyNum < (panel_tile_capacity(p->vconfig.memops) ? 1 : 2)) {
+                 // usleep(100);
+                 // loge("nEmptyNum: %d", nEmptyNum);
+                 return VDECODE_RESULT_NO_FRAME_BUFFER;

@@ -92,7 +92,7 @@ typedef struct {
     char tls_error[80];
 
     uint32_t gen;
-    bool rtsp, r8;
+    bool rtsp, r8, h3c;
     const char *reason;
 
 } cam_sess_t;
@@ -238,7 +238,7 @@ static bool publish_video(const uint16_t *pixels,unsigned w,unsigned h)
 {
     size_t len=8+2*w*h;
     xSemaphoreTake(s_lock,portMAX_DELAY);
-    bool ok=s_jpeg && pixels==(uint16_t *)(s_jpeg+8) && len<=s_jpeg_capacity;
+    bool ok=s_worker_sess.gen==s_gen && s_jpeg && pixels==(uint16_t *)(s_jpeg+8) && len<=s_jpeg_capacity;
     if (ok) {
         memcpy(s_jpeg,"RGB5",4);
         s_jpeg[4]=w; s_jpeg[5]=w>>8;
@@ -250,6 +250,11 @@ static bool publish_video(const uint16_t *pixels,unsigned w,unsigned h)
     xSemaphoreGive(s_lock);
     if (ok) set_status(BAMBU_CAM_STREAMING,"实时画面");
     return ok;
+}
+
+bool bb_r8_cancelled(void)
+{
+    return s_worker_sess.gen != s_gen;
 }
 
 static bool camera_cancelled(void *context)
@@ -427,7 +432,7 @@ static esp_err_t stream_session(cam_sess_t *sess)
                 esp_tls_conn_destroy(tls);
                 return ESP_ERR_TIMEOUT;
             }
-            sess->reason=bb_r8_run(tls,sess->printer_ip,sess->access_code,publish_video);
+            sess->reason=bb_r8_run(tls,sess->printer_ip,sess->access_code,publish_video,sess->h3c);
         } else sess->reason=bb_rtsp_run(tls,sess->printer_ip,sess->access_code,publish_video);
         esp_tls_conn_destroy(tls);
         return ESP_FAIL;
@@ -688,6 +693,7 @@ static esp_err_t start_session_locked(const bambu_lan_config_t *cfg)
     strlcpy(s_worker_sess.printer_ip, cfg->printer_ip, sizeof(s_worker_sess.printer_ip));
     strlcpy(s_worker_sess.access_code, cfg->access_code, sizeof(s_worker_sess.access_code));
     s_worker_sess.r8 = r8;
+    s_worker_sess.h3c = cfg->model == BAMBU_MODEL_H3C;
     if (cfg->verify_printer || r8)
         strlcpy(s_worker_sess.expected_serial, cfg->serial, sizeof(s_worker_sess.expected_serial));
     s_worker_sess.gen = s_gen;

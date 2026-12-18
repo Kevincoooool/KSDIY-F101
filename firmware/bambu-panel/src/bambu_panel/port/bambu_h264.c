@@ -17,6 +17,7 @@ volatile unsigned bb_sessions,bb_decoded,bb_published,bb_width,bb_height,bb_keys
 /* The VE lease is exclusive. Match the actual decoder instance, not
  * normalized, mutable stream metadata inside the Cedar wrapper. */
 static VideoDecoder *ippp_720;
+#include "cedar_r9.inc"
 int bb_native_camera_tiles(void) { return ippp_720!=NULL; }
 int bb_720_sync_decoder(VideoDecoder *dec) { return dec && dec==ippp_720; }
 #include "bb_rgb_slot.h"
@@ -25,7 +26,7 @@ struct bb_video {
     bb_publish_fn publish;
     int64_t last;
     unsigned decoded,converted,published,empty;
-    bool thumbnail, r8;
+    bool thumbnail, r8, h3c;
 
 };
 
@@ -38,10 +39,18 @@ bb_video_t *bb_video_create(bb_publish_fn publish)
     return v;
 }
 
-void bb_video_destroy(bb_video_t *v)
+static void close_decoder(bb_video_t *v)
 {
     if (ippp_720==v->dec) ippp_720=NULL;
     if (v->dec) DestroyVideoDecoder(v->dec);
+    if(v->h3c)pool_detach();
+    v->dec=NULL;
+    v->empty=0;
+}
+
+void bb_video_destroy(bb_video_t *v)
+{
+    close_decoder(v);
     printf("[X2D] pictures=%u converted=%u published=%u\n",v->decoded,v->converted,v->published);
     free(v);
     bb_release_video();
@@ -53,15 +62,30 @@ unsigned bb_idr_alias_credit(void)
     unsigned frame=((bb_width+31u)&~31u)*((bb_height+31u)&~31u)*3u/2u;
     return frame*(bb_refs+1u);
 }
+/* H3C secondary is cropped from 1632x1232 and stored in 1248 MB32 rows.
+ * Keep the extended height limited to the observed keyframe stream. */
+static bool h3c_secondary(const bb_video_t *v,unsigned w,unsigned h)
+{
+    return v->h3c && w==1632 && h==1224;
+}
 static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
 {
     VideoStreamInfo info={0};
     unsigned refs=0;
     bb_error=1;
     if (!osmo_h264_sps(au,len,&info.nWidth,&info.nHeight,&refs))return false;
+    /* H3C changes SPS in-band. Keep the worker and the first new IDR. */
+    if(v->dec){
+        if(bb_width==(unsigned)info.nWidth && bb_height==(unsigned)info.nHeight && bb_refs==refs){
+            bb_error=0;
+            return true;
+        }
+        printf("[switch] SPS %ux%u -> %dx%d\n",bb_width,bb_height,info.nWidth,info.nHeight);
+        close_decoder(v);
+    }
     bb_width=info.nWidth;bb_height=info.nHeight;bb_refs=refs;
     bb_error=2;
-    if(info.nWidth<16 || info.nWidth>1920 || info.nHeight<16 || info.nHeight>1088)return false;
+    if(info.nWidth<16 || info.nWidth>1920 || info.nHeight<16 || (info.nHeight>1088 && !h3c_secondary(v,info.nWidth,info.nHeight)))return false;
     info.eCodecFormat=VIDEO_CODEC_FORMAT_H264;
     info.nFrameRate=25;
     info.bIsFramePackage=1;
@@ -74,7 +98,8 @@ static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
     bb_error=4;
     VConfig cfg={0};
     cfg.memops=MemAdapterGetOpsS();
-    if (!cfg.memops) return false;
+    if (!cfg.memops) {printf("[H3C] E4 memops\n");return false;}
+    if(v->h3c)pool_attach(&cfg);
     cfg.eOutputPixelFormat=PIXEL_FORMAT_NV12;
     cfg.bNoBFrames=1;
     cfg.bThumbnailMode=v->thumbnail;
@@ -89,7 +114,13 @@ static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
     v->dec=CreateVideoDecoder();
     printf("[X2D] H264 %dx%d refs=%u keyframes=%d\n",info.nWidth,info.nHeight,refs,v->thumbnail);
     if (v->thumbnail || (refs==2 && info.nWidth==1280 && info.nHeight==720)) ippp_720=v->dec;
-    if (!v->dec || InitializeVideoDecoder(v->dec,&info,&cfg)) return false;
+    if (!v->dec) {printf("[H3C] E4 create\n");return false;}
+    int rc=InitializeVideoDecoder(v->dec,&info,&cfg);
+    if (rc) {
+        extern volatile unsigned bb_miss,bb_peak;
+        printf("[H3C] E4 init=%d miss=%u peak=%u\n",rc,bb_miss,bb_peak);
+        return false;
+    }
     bb_error=0;
     return true;
 }
@@ -102,7 +133,10 @@ static bool present(bb_video_t *v,VideoPicture *pic)
     unsigned pitch=pic->nLineStride;
     /* Native 4:2:0 MB32: both planes are independently rounded to tile rows. */
     unsigned rows=pic->nHeight;
-    if (tiled && (!pitch || pitch>1920 || pitch%32 || !rows || rows>1088 || rows%32 ||
+    unsigned max_rows=h3c_secondary(v,bb_width,bb_height) && pitch==1632 ? 1248 : 1088;
+    if(tiled && v->h3c && tile && ((void *)pic->pData0!=tile || (unsigned)pic->nBufSize>tile_bytes))
+        return false;
+    if (tiled && (!pitch || pitch>1920 || pitch%32 || !rows || rows>max_rows || rows%32 ||
         pic->nBufSize<0 || (size_t)pic->nBufSize<(size_t)pitch*(rows+((rows/2+31)&~31u)) ||
         !pic->pData0 || pic->pData1!=pic->pData0+pitch*rows)) {
         printf("[X2D] unexpected tiles %ux%d size=%d\n",pitch,rows,pic->nBufSize);
@@ -113,7 +147,7 @@ static bool present(bb_video_t *v,VideoPicture *pic)
     if (w<=0) w=pic->nWidth;
     if (h<=0) h=pic->nHeight;
     if (l<0 || t<0 || w<2 || h<2 || pitch>4096 || (pitch&1) || l+w>(int)pitch ||
-        t+h>pic->nHeight || pic->nHeight>1088 || !pic->pData0 || !pic->pData1 ||
+        t+h>pic->nHeight || rows>max_rows || !pic->pData0 || !pic->pData1 ||
         (pic->ePixelFormat!=PIXEL_FORMAT_NV12 && pic->ePixelFormat!=PIXEL_FORMAT_NV21 &&
          !(tiled && pic->ePixelFormat==PIXEL_FORMAT_YUV_MB32_420))) return false;
     unsigned dw=BB_RGB_W,dh=BB_RGB_W*h/w;
@@ -154,7 +188,7 @@ static bool present(bb_video_t *v,VideoPicture *pic)
 int bb_video_input(void *ctx,const uint8_t *au,size_t n,bool idr)
 {
     bb_video_t *v=ctx;
-    if (!v->dec && (!idr || !open_decoder(v,au,n))) return -1;
+    if ((!v->dec || (v->h3c && idr)) && (!idr || !open_decoder(v,au,n))) return -1;
     if (v->thumbnail && !idr) return 0;
     char *buf=NULL,*ring=NULL;
     int size=0,tail=0;
@@ -170,6 +204,11 @@ int bb_video_input(void *ctx,const uint8_t *au,size_t n,bool idr)
     ++v->empty;
     for (int i=0;i<16;i++) {
         int rc=DecodeVideoStream(v->dec,0,v->thumbnail,0,-1);
+        if(v->h3c && !tile_intact()){
+            printf("[guard] tile overwrite bytes=%u\n",tile_bytes);
+            bb_error=7;
+            return -1;
+        }
         VideoPicture *pic;
         bool drained=false;
         while ((pic=RequestPicture(v->dec,0))) {
@@ -200,36 +239,80 @@ static uint32_t r8_clock(void){return esp_timer_get_time()/1000;}
 typedef struct {
     esp_tls_t *tls;
     bb_video_t *video;
+    uint32_t last_rx;
+    panel_io *io;
 } r9_stream_t;
+static uint32_t lens_tick;
+void bb_h3c_switch_started(void)
+{
+    __atomic_store_n(&lens_tick,r8_clock(),__ATOMIC_RELAXED);
+}
 static int r8_rx(void *t,void *p,size_t n)
 {
     r9_stream_t *stream=t;
     bb_video_t *v=stream->video;
-    if(v->published) {
-        /* RTCP and keepalives are not video. Count from the last published
-         * preview, including the time already spent in partial reads. */
-        uint32_t age=r8_clock()-(uint32_t)(v->last/1000);
-        if(age>=3000) return -1;
-        f101_tls_read_timeout(stream->tls,3000-age);
+    uint32_t start=v->published?(uint32_t)(v->last/1000):r8_clock();
+    bool h3c=v->published && v->h3c;
+    bool alive=h3c && stream->io->probe_ok;
+    unsigned limit=v->published?3000:8000;
+    if(alive){
+        /* Bound even a successful PLAY with no subsequent IDR. */
+        unsigned before_ack=stream->io->probe_ack-start;
+        limit=before_ack<2000?before_ack+2000:4000;
     }
-    return esp_tls_conn_read(stream->tls,p,n);
+    unsigned instant=0;
+    for(;;){
+        if(bb_r8_cancelled())return -1;
+        uint32_t now=r8_clock(),age=now-start,silent=now-stream->last_rx;
+        uint32_t tick=__atomic_load_n(&lens_tick,__ATOMIC_RELAXED);
+        unsigned elapsed=now-tick;
+        /* Only until the next published picture. Do not cut a keyframe
+           in flight just because the previous picture was already old. */
+        bool pending=h3c && tick && elapsed<age;
+        /* The old picture can be almost 3 s old when a switch starts.
+           Finish receiving a returning burst, bounded from the last picture. */
+        unsigned deadline=limit;
+        if(h3c && !alive && silent<900 && age>=2700)deadline=4000;
+        if(age>=deadline || (alive && silent>=1200) || (!alive && ((pending && elapsed>=1200 && silent>=900) ||
+                                    (h3c && silent>=1500)))){
+            printf("[rx] timeout frame=%u silent=%u switch=%u\n",age,silent,pending?elapsed:0);
+            return -1;
+        }
+        if(h3c && !alive && stream->io->allow_probe && silent>=600)
+            return PANEL_IDLE;
+        unsigned left=deadline-age;
+        unsigned poll=v->published?300:3000;
+        if(pending && elapsed<1200 && poll>1200-elapsed)poll=1200-elapsed;
+        f101_tls_read_timeout(stream->tls,left>poll?poll:left);
+        int r=esp_tls_conn_read(stream->tls,p,n);
+        if(r>0)stream->last_rx=r8_clock();
+        if(r!=MBEDTLS_ERR_SSL_WANT_READ)return r;
+        if(r8_clock()==now){
+            if(++instant>=4)return r;
+        }else instant=0;
+    }
 }
 static int r8_tx(void *t,const void *p,size_t n)
 {
     return esp_tls_conn_write(((r9_stream_t *)t)->tls,p,n);
 }
-static bool r8_idr(void *v,uint8_t *au,size_t n){return bb_video_input(v,au,n,true)==0;}
-const char *bb_r8_run(esp_tls_t *tls,const char *ip,const char *code,bb_publish_fn publish)
+static bool r8_idr(void *v,uint8_t *au,size_t n){return !bb_r8_cancelled() && bb_video_input(v,au,n,true)==0;}
+const char *bb_r8_run(esp_tls_t *tls,const char *ip,const char *code,bb_publish_fn publish,bool h3c)
 {
     bb_video_t *v=bb_video_create(publish);
     if(!v)return "相机内存不足";
-    v->r8=true; v->thumbnail=true;
+    v->r8=true; v->thumbnail=true; v->h3c=h3c;
     extern void *bb_font_scratch(void);
     uint8_t *bank=bb_font_scratch();
     _Static_assert(AU_MAX<=284084, "RTSP staging overflow");
-    r9_stream_t stream={tls,v};
+    r9_stream_t stream={tls,v,r8_clock(),NULL};
     bb_error=bb_width=bb_height=bb_refs=0;
-    panel_io io={&stream,r8_rx,r8_tx,r8_clock,v,r8_idr,true,bank?bank+1433600:NULL};
+    panel_io io={
+        .conn=&stream, .read=r8_rx, .write=r8_tx, .millis=r8_clock,
+        .decoder=v, .decode=r8_idr, .keyframes_only=true,
+        .staging=bank?bank+1433600:NULL
+    };
+    stream.io=&io;
     int rc=panel_stream(&io,ip,code);
     bool interrupted=v->published && (rc==-5 || rc==-9);
     if(rc==-7)printf("[R9] RTP/decoder E%u %ux%u R%u\n",bb_error,bb_width,bb_height,bb_refs);
