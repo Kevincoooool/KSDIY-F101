@@ -4,8 +4,23 @@
 
 | 构建方式 | 应用版本 | 分区参考 |
 | --- | --- | --- |
-| 屏上切换应用（AB1） | 0.4.27 | [bootA 和 bootB 各 7 MiB](config/sys_partition_bambu_ab1_nor.fex) |
+| 屏上切换应用（AB1） | 0.4.28 | [bootA 和 bootB 各 7 MiB](config/sys_partition_bambu_ab1_nor.fex) |
 | 普通版 | 0.4.18 | [单应用 NOR](config/sys_partition_bambu_nor.fex) |
+
+## AB1 0.4.28 · X2D 预览和 MQTT 重连（测试版）
+
+X2D 和 H3C 的关键帧解码共用预留内存分配逻辑，检查画面缓冲边界，并在关闭解码器后释放。初始化失败时，E4A、E4B、E4C 分别表示内存接口、创建和初始化阶段。预览维持 256×144，优先保障出画。
+
+MQTT 在持续发送但长时间未收到数据时也会探测连接。断线后保留收包超时、对端关闭、报文过大等具体原因。
+
+沿用下节的 Cedar 补丁和构建步骤。可在本目录运行以下主机测试，第二条命令需指定包含 lichee 的 SDK 根目录。
+
+```sh
+python3 tools/test_bambu_r9.py
+F101_SDK=/path/to/sdk python3 tools/test_bambu_mqtt.py
+```
+
+[下载 0.4.28 测试版](https://ksdiy.top/f101/releases/)。主机回归、镜像和 OTA 校验已通过，尚未上板或连接实体打印机验证。更换分区布局前请备份并全盘擦除，屏上升级会覆盖备用槽。
 
 ## AB1 0.4.27 · H3C 局域网预览（测试版）
 

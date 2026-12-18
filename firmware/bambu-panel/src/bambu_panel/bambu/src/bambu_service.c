@@ -605,7 +605,7 @@ static void mqtt_event(void *handler_args, esp_event_base_t base, int32_t event_
         break;
     case MQTT_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "MQTT disconnected");
-        if(s_auth_failed_gen!=gen)set_state(gen, BAMBU_SVC_NETWORK_ERROR,false,"MQTT 已断开");
+        if(!s_mqtt_teardown && s_auth_failed_gen!=gen)set_state(gen, BAMBU_SVC_NETWORK_ERROR,false,"MQTT 已断开");
         s_mqtt_teardown = true;
         break;
     case MQTT_EVENT_ERROR: {
@@ -616,7 +616,12 @@ static void mqtt_event(void *handler_args, esp_event_base_t base, int32_t event_
             s_auth_failed_gen=gen;
             set_state(gen, BAMBU_SVC_AUTH_ERROR,false,"认证失败，请核对当前 LAN 访问码与开发者模式");
         } else {
-            set_state(gen, BAMBU_SVC_NETWORK_ERROR, false, "MQTT 连接中断，正在重试…");
+            const char *why="MQTT 连接中断，正在重试…";
+#ifdef F101_MQTT_DETAIL
+            if(event->error_handle && event->error_handle->detail)why=event->error_handle->detail;
+#endif
+            ESP_LOGW(TAG,"%s",why);
+            set_state(gen, BAMBU_SVC_NETWORK_ERROR, false, why);
         }
         s_mqtt_teardown = true;
         break;
@@ -779,7 +784,8 @@ static void worker_task(void *arg)
             if(err==ESP_OK){
                 int64_t last_push=esp_timer_get_time();
                 while(gen==s_gen && s_mqtt && !s_mqtt_teardown && !ksdiy_power_key_deep_standby()){
-                    if(!generation_sleep(gen,500))break;
+                    if(!generation_sleep(gen,500) || s_mqtt_teardown)break;
+                    if(s_snap.connected)backoff_ms=2000;
                     check_status_freshness(gen);
                     uint32_t min_ms=bambu_model_pushall_min_ms(s_cfg.model);
                     if(min_ms<(uint32_t)CONFIG_BAMBU_PUSHALL_MIN_INTERVAL_MS)min_ms=CONFIG_BAMBU_PUSHALL_MIN_INTERVAL_MS;
@@ -791,7 +797,7 @@ static void worker_task(void *arg)
             if(gen!=s_gen)break;
             if(ksdiy_power_key_deep_standby())continue;
             if(s_auth_failed_gen==gen)continue;
-            set_state(gen, BAMBU_SVC_NETWORK_ERROR,false,"连接中断，正在重试…");
+            if(!s_mqtt_teardown)set_state(gen, BAMBU_SVC_NETWORK_ERROR,false,"连接中断，正在重试…");
             generation_sleep(gen,backoff_ms);
             if(backoff_ms<15000)backoff_ms=backoff_ms*2>15000?15000:backoff_ms*2;
         }

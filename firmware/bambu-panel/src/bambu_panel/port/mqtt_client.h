@@ -7,10 +7,11 @@ typedef const char *esp_event_base_t;
 typedef enum { MQTT_EVENT_CONNECTED, MQTT_EVENT_DISCONNECTED, MQTT_EVENT_SUBSCRIBED,
                MQTT_EVENT_DATA, MQTT_EVENT_ERROR } esp_mqtt_event_id_t;
 #define ESP_EVENT_ANY_ID (-1)
+#define F101_MQTT_DETAIL 1
 #define MQTT_PROTOCOL_V_3_1_1 4
 #define MQTT_ERROR_TYPE_CONNECTION_REFUSED 2
 typedef struct f101_mqtt_client *esp_mqtt_client_handle_t;
-typedef struct { int error_type; int connect_return_code; } esp_mqtt_error_codes_t;
+typedef struct { int error_type; int connect_return_code; const char *detail; } esp_mqtt_error_codes_t;
 typedef struct {
     int msg_id;
     bool subscribe_denied;

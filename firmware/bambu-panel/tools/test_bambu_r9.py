@@ -25,6 +25,8 @@ with tempfile.TemporaryDirectory() as tmp:
     video=app/'port/bambu_h264.c'
     adapter=app/'port/cedar_r9.inc'
     vs=video.read_text()
+    assert "if(v->r8)pool_attach(&cfg);" in video.read_text()
+    assert "if(v->r8 && !tile_intact())" in video.read_text()
     pool=adapter.read_text()
     (d/'receive.inc').write_text(extract(video,'static int r8_rx('))
     (d/'tile.inc').write_text(pool[pool.index('static void *tile;'):pool.index('static void *pool_alloc')]+

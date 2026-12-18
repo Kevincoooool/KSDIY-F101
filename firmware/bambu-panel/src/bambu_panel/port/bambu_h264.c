@@ -43,7 +43,7 @@ static void close_decoder(bb_video_t *v)
 {
     if (ippp_720==v->dec) ippp_720=NULL;
     if (v->dec) DestroyVideoDecoder(v->dec);
-    if(v->h3c)pool_detach();
+    if(v->r8)pool_detach();
     v->dec=NULL;
     v->empty=0;
 }
@@ -57,6 +57,7 @@ void bb_video_destroy(bb_video_t *v)
 }
 
 volatile unsigned bb_refs,bb_error;
+static unsigned bb_init_stage;
 unsigned bb_idr_alias_credit(void)
 {
     unsigned frame=((bb_width+31u)&~31u)*((bb_height+31u)&~31u)*3u/2u;
@@ -95,11 +96,12 @@ static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
     extern bool bb_snapshot_layout(bool);
     bb_error=3;
     if(!bb_snapshot_layout(v->thumbnail))return false;
-    bb_error=4;
+    bb_error=4; bb_init_stage=1;
     VConfig cfg={0};
     cfg.memops=MemAdapterGetOpsS();
     if (!cfg.memops) {printf("[H3C] E4 memops\n");return false;}
-    if(v->h3c)pool_attach(&cfg);
+    /* Both 260 KiB IDR streams need Cedar reserved tile accounting. */
+    if(v->r8)pool_attach(&cfg);
     cfg.eOutputPixelFormat=PIXEL_FORMAT_NV12;
     cfg.bNoBFrames=1;
     cfg.bThumbnailMode=v->thumbnail;
@@ -111,10 +113,12 @@ static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
     cfg.nHorizonScaleDownRatio=cfg.nVerticalScaleDownRatio=cfg.bScaleDownEn;
     cfg.nVbvBufferSize=v->r8 ? 260*1024 : 224*1024;
     bb_sessions++;bb_width=info.nWidth;bb_height=info.nHeight;bb_keys=v->thumbnail;
+    bb_init_stage=2;
     v->dec=CreateVideoDecoder();
     printf("[X2D] H264 %dx%d refs=%u keyframes=%d\n",info.nWidth,info.nHeight,refs,v->thumbnail);
     if (v->thumbnail || (refs==2 && info.nWidth==1280 && info.nHeight==720)) ippp_720=v->dec;
     if (!v->dec) {printf("[H3C] E4 create\n");return false;}
+    bb_init_stage=3;
     int rc=InitializeVideoDecoder(v->dec,&info,&cfg);
     if (rc) {
         extern volatile unsigned bb_miss,bb_peak;
@@ -134,7 +138,7 @@ static bool present(bb_video_t *v,VideoPicture *pic)
     /* Native 4:2:0 MB32: both planes are independently rounded to tile rows. */
     unsigned rows=pic->nHeight;
     unsigned max_rows=h3c_secondary(v,bb_width,bb_height) && pitch==1632 ? 1248 : 1088;
-    if(tiled && v->h3c && tile && ((void *)pic->pData0!=tile || (unsigned)pic->nBufSize>tile_bytes))
+    if(tiled && v->r8 && tile && ((void *)pic->pData0!=tile || (unsigned)pic->nBufSize>tile_bytes))
         return false;
     if (tiled && (!pitch || pitch>1920 || pitch%32 || !rows || rows>max_rows || rows%32 ||
         pic->nBufSize<0 || (size_t)pic->nBufSize<(size_t)pitch*(rows+((rows/2+31)&~31u)) ||
@@ -204,7 +208,7 @@ int bb_video_input(void *ctx,const uint8_t *au,size_t n,bool idr)
     ++v->empty;
     for (int i=0;i<16;i++) {
         int rc=DecodeVideoStream(v->dec,0,v->thumbnail,0,-1);
-        if(v->h3c && !tile_intact()){
+        if(v->r8 && !tile_intact()){
             printf("[guard] tile overwrite bytes=%u\n",tile_bytes);
             bb_error=7;
             return -1;
@@ -326,7 +330,8 @@ const char *bb_r8_run(esp_tls_t *tls,const char *ip,const char *code,bb_publish_
         case 1:return "相机 SPS 解析失败 E1";
         case 2:return "视频尺寸超限 E2";
         case 3:return "解码缓冲区不可用 E3";
-        case 4:return "解码器初始化失败 E4";
+        case 4:return bb_init_stage==1?"解码内存接口失败 E4A":
+                      bb_init_stage==2?"解码器创建失败 E4B":"解码器初始化失败 E4C";
         case 5:return "视频码流缓冲不足 E5";
         case 6:return "视频帧提交失败 E6";
         case 7:return "视频画面转换失败 E7";

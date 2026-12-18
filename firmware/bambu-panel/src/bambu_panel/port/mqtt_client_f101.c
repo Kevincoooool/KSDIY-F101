@@ -35,6 +35,7 @@ struct f101_mqtt_client {
     void *callback_arg;
     esp_tls_t *tls;
     unsigned short next_id;
+    const char *failure;
 };
 
 static void notify(esp_mqtt_client_handle_t c, int id, esp_mqtt_event_t *event)
@@ -55,7 +56,8 @@ static int read_exact(esp_mqtt_client_handle_t c, unsigned char *buf, int count,
         if (n == MBEDTLS_ERR_SSL_WANT_READ || n == MBEDTLS_ERR_SSL_WANT_WRITE) {
             if (idle && done == 0) return 0;
             if (esp_timer_get_time() < deadline) continue;
-        }
+            c->failure="MQTT 收包超时";
+        } else c->failure=n==0?"MQTT 对端关闭":"MQTT TLS 读取失败";
         return -1;
     }
     return done == count ? done : -1;
@@ -71,7 +73,11 @@ static int read_packet(esp_mqtt_client_handle_t c, unsigned char *buf)
         unsigned char v = buf[header++];
         remaining += (v & 127u) * multiplier;
         if (!(v & 128u)) {
-            if (remaining > (unsigned)(c->capacity - header)) return -1;
+            if (remaining > (unsigned)(c->capacity - header)) {
+                c->failure="MQTT 消息过大";
+                printf("[MQTT] packet=%u capacity=%d\n",remaining+header,c->capacity);
+                return -1;
+            }
             if (remaining && read_exact(c, buf + header, remaining, false) != (int)remaining) return -1;
             return header + remaining;
         }
@@ -114,10 +120,13 @@ static void mqtt_task(void *arg)
     bool error_reported = false;
     esp_mqtt_error_codes_t error = {0};
     esp_mqtt_event_t event = {.error_handle = &error};
+    c->failure="MQTT 内存不足";
     c->tls = esp_tls_init();
     if (!rx || !c->tls) goto error;
+    c->failure="MQTT TLS 连接失败";
     esp_tls_cfg_t tls_cfg = {.skip_common_name = c->insecure, .timeout_ms = c->timeout_ms};
     if (esp_tls_conn_new_sync(c->host, strlen(c->host), c->port, &tls_cfg, c->tls) != 1) goto error;
+    c->failure="MQTT 握手失败";
     f101_tls_read_timeout(c->tls, 500);
     MQTTPacket_connectData conn = MQTTPacket_connectData_initializer;
     char client_id[40];
@@ -148,7 +157,9 @@ static void mqtt_task(void *arg)
     c->connected = true;
     notify(c, MQTT_EVENT_CONNECTED, NULL);
     int64_t last_tx = esp_timer_get_time(), last_rx = last_tx;
+    bool probing=false;
     while (!c->stop) {
+        c->failure="MQTT 发送失败";
         mqtt_tx_t tx;
         while (xQueueReceive(c->tx, &tx, 0) == pdTRUE) {
             int written = esp_tls_conn_write(c->tls, tx.bytes, tx.length);
@@ -157,15 +168,21 @@ static void mqtt_task(void *arg)
             last_tx = esp_timer_get_time();
         }
         int64_t now = esp_timer_get_time();
-        if (now - last_tx > (int64_t)c->keepalive * 500000) {
+        /* Outbound control traffic must not starve a receive-side probe. */
+        if (now - last_tx > (int64_t)c->keepalive * 500000 ||
+            (!probing && now - last_rx > (int64_t)c->keepalive * 500000)) {
             int n = MQTTSerialize_pingreq(rx, c->capacity);
             if (esp_tls_conn_write(c->tls, rx, n) != n) goto error;
+            probing=true;
             last_tx = now;
         }
+        c->failure="MQTT 心跳超时";
         if (now - last_rx > (int64_t)c->keepalive * 1500000) goto error;
+        c->failure="MQTT 报文异常";
         size = read_packet(c, rx);
         if (size < 0) goto error;
         if (!size) continue;
+        probing=false;
         last_rx = esp_timer_get_time();
         unsigned kind = rx[0] >> 4;
         if (kind == PUBLISH) {
@@ -199,6 +216,7 @@ static void mqtt_task(void *arg)
     }
     goto cleanup;
 error:
+    error.detail=c->failure;
     if (!c->stop) { notify(c, MQTT_EVENT_ERROR, &event); error_reported = true; }
 cleanup:
     c->connected = false;
