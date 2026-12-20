@@ -170,7 +170,11 @@ static bool model_token(const char *s, const char *token)
 
 bambu_model_t bambu_model_from_serial(const char *serial)
 {
-    if (!serial || strlen(serial) != 15) return BAMBU_MODEL_OTHER;
+    if (!serial) return BAMBU_MODEL_OTHER;
+    size_t len = strlen(serial);
+    /* The H3C account catalog also reports 18-character 32X identifiers. */
+    if (len != 15 && !(len == 18 && !strncasecmp(serial, "32X", 3)))
+        return BAMBU_MODEL_OTHER;
     for (const char *p = serial; *p; ++p)
         if (!isalnum((unsigned char)*p)) return BAMBU_MODEL_OTHER;
     if (!strncasecmp(serial, "22E", 3)) return BAMBU_MODEL_P2S;

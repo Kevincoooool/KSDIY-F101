@@ -43,4 +43,7 @@ int esp_mqtt_client_publish(esp_mqtt_client_handle_t client, const char *topic,
                             const char *data, int len, int qos, int retain);
 /* Fixed, non-retained read-only status query for the Bambu China broker. */
 int f101_mqtt_request_bambu_snapshot(esp_mqtt_client_handle_t client, const char *serial);
+/* Fixed, non-retained H3C lens selection only. Generic cloud publish stays blocked. */
+int f101_mqtt_switch_h3c(esp_mqtt_client_handle_t client, const char *serial,
+                         int target, uint32_t sequence);
 int esp_mqtt_client_subscribe(esp_mqtt_client_handle_t client, const char *topic, int qos);

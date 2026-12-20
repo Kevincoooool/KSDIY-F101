@@ -7,6 +7,25 @@
 | 屏上切换应用（AB1） | 0.4.28 | [bootA 和 bootB 各 7 MiB](config/sys_partition_bambu_ab1_nor.fex) |
 | 普通版 | 0.4.18 | [单应用 NOR](config/sys_partition_bambu_nor.fex) |
 
+## H3C 中国区账号切镜与预览内存
+
+在中国区账号下选中 H3C，打开相机页即可切换主摄和鸟瞰摄像头。切镜通过账号 MQTT 发送，画面仍依赖局域网 RTSPS 或已配置的 Bambuddy。仅登录账号且离开局域网时，切镜成功也可能没有画面。
+
+屏幕校验选机、机型、订阅和双摄状态，只允许在镜头 4 和 5 之间切换。收到目标镜头状态后才结束等待，8 秒内未收到确认会提示用户。普通云端消息发布仍被禁用。X2D 和 H3C 预览期间会暂停新封面下载，等待在途下载释放内存后再启动视频，避免 Cedar 初始化时与封面争用内存。
+
+在本目录用 Linux 主机执行回归测试，`F101_SDK` 指向包含 `lichee` 的 SDK v1.2 根目录。
+
+```sh
+export F101_SDK=/path/to/sdk
+python3 tools/test_bambu_cover.py
+python3 tools/test_bambu_cloud_lens.py
+python3 tools/test_bambu_mqtt.py
+python3 tools/test_bambu_keyframe.py
+python3 tools/test_bambu_r9.py
+```
+
+[TUTK 离线实验](tools/tutk/README.md)只验证本地传输和关键帧重组，未接入固件。
+
 ## AB1 0.4.28 · X2D 预览和 MQTT 重连（测试版）
 
 X2D 和 H3C 的关键帧解码共用预留内存分配逻辑，检查画面缓冲边界，并在关闭解码器后释放。初始化失败时，E4A、E4B、E4C 分别表示内存接口、创建和初始化阶段。预览维持 256×144，优先保障出画。

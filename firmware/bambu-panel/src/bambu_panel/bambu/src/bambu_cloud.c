@@ -275,9 +275,11 @@ static bool report_is_live(const printer_report_t *report, int64_t now)
 
 static void stop_mqtt(void)
 {
-    if (mqtt) esp_mqtt_client_destroy(mqtt);
-    mqtt = NULL;
+    /* Remove the handle under the same lock as lens enqueue. The MQTT task
+       needs this lock for its last callback, so join it only after unlock. */
     xSemaphoreTake(lock, portMAX_DELAY);
+    esp_mqtt_client_handle_t old = mqtt;
+    mqtt = NULL;
     mqtt_ready = mqtt_ended = auth_refused = false;
     pending_subscription = NULL;
     for (unsigned i = 0; i < BAMBU_CLOUD_DEVICE_MAX; ++i) {
@@ -287,6 +289,7 @@ static void stop_mqtt(void)
         bambu_filament_reset(&reports[i].status);
     }
     xSemaphoreGive(lock);
+    if (old) esp_mqtt_client_destroy(old);
 }
 
 static bool request_snapshot_locked(const char *serial, int64_t now)
@@ -399,6 +402,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     (void)base;
     const esp_mqtt_event_t *event = data;
     xSemaphoreTake(lock, portMAX_DELAY);
+    if (!mqtt) { xSemaphoreGive(lock); return; }
     if (id == MQTT_EVENT_CONNECTED) {
         mqtt_ready = true;
         next_snapshot = esp_timer_get_time();
@@ -451,7 +455,10 @@ static bool start_mqtt(void)
         .buffer.size = BAMBUSTREAM_MAX_TOTAL,
         .read_only = true,
     };
-    mqtt = esp_mqtt_client_init(&cfg);
+    esp_mqtt_client_handle_t client = esp_mqtt_client_init(&cfg);
+    xSemaphoreTake(lock, portMAX_DELAY);
+    mqtt = client;
+    xSemaphoreGive(lock);
     if (mqtt &&
         esp_mqtt_client_register_event(mqtt, ESP_EVENT_ANY_ID, mqtt_event, NULL) == ESP_OK &&
         esp_mqtt_client_start(mqtt) == ESP_OK) return true;
@@ -1006,16 +1013,48 @@ static void copy_view_locked(bambu_cloud_view_t *out)
     if (isfinite(status->chamber_temp)) out->metrics |= BAMBU_CLOUD_CHAMBER;
 }
 
+static const bb_liveview_t *liveview_locked(const char *serial)
+{
+    const printer_report_t *r = selected_report();
+    if (!view.signed_in || !r || strcmp(r->serial, serial) ||
+        !report_is_live(r, esp_timer_get_time())) return NULL;
+    return &r->status.camera;
+}
+
 bool bambu_cloud_liveview(const char *serial, bb_liveview_t *out)
 {
-    if(!lock || !serial || !*serial || !out)return false;
-    xSemaphoreTake(lock,portMAX_DELAY);
-    const printer_report_t *r=selected_report();
-    bool ok=view.signed_in && r && !strcmp(r->serial,serial) &&
-            report_is_live(r,esp_timer_get_time());
-    if(ok)*out=r->status.camera;
+    if (!lock || !serial || !*serial || !out) return false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    const bb_liveview_t *cam = liveview_locked(serial);
+    bool ok = cam != NULL;
+    if (ok) *out = *cam;
     xSemaphoreGive(lock);
     return ok;
+}
+
+int bambu_cloud_h3c_target(const bb_liveview_t *cam)
+{
+    if (!cam || !cam->have_current || cam->count != 2 ||
+        cam->ready == BB_CAM_RELEASED || cam->ready == BB_CAM_ABSENT) return -1;
+    if (!((cam->ids[0] == 4 && cam->ids[1] == 5) ||
+          (cam->ids[0] == 5 && cam->ids[1] == 4))) return -1;
+    return cam->current == 4 ? 5 : cam->current == 5 ? 4 : -1;
+}
+
+esp_err_t bambu_cloud_switch_h3c(const char *serial, int target)
+{
+    static uint32_t sequence = 20000;
+    if (!lock || !serial || (target != 4 && target != 5)) return ESP_ERR_INVALID_ARG;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    esp_err_t rc = ESP_ERR_INVALID_STATE;
+    const bb_liveview_t *cam = liveview_locked(serial);
+    if (mqtt && !view.busy && bambu_cloud_h3c_target(cam) == target &&
+        bambu_model_from_serial(serial) == BAMBU_MODEL_H3C &&
+        bambu_model_from_devmodel(devices[view.selected].model) == BAMBU_MODEL_H3C) {
+        rc = f101_mqtt_switch_h3c(mqtt, serial, target, ++sequence) > 0 ? ESP_OK : ESP_FAIL;
+    }
+    xSemaphoreGive(lock);
+    return rc;
 }
 
 void bambu_cloud_selected_snapshot(bambu_cloud_view_t *out, bambu_cloud_device_t *selected)

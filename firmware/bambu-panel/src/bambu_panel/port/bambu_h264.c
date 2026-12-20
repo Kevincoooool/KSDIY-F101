@@ -300,17 +300,65 @@ static int r8_tx(void *t,const void *p,size_t n)
 {
     return esp_tls_conn_write(((r9_stream_t *)t)->tls,p,n);
 }
-static bool r8_idr(void *v,uint8_t *au,size_t n){return !bb_r8_cancelled() && bb_video_input(v,au,n,true)==0;}
+bb_video_t *bb_keyframe_open(bb_publish_fn publish, bool h3c)
+{
+    if (!publish) return NULL;
+    bb_video_t *v=bb_video_create(publish);
+    if (!v) return NULL;
+    v->r8=true;
+    v->thumbnail=true;
+    v->h3c=h3c;
+    bb_error=bb_width=bb_height=bb_refs=0;
+    return v;
+}
+
+/* RTP already joins parameter sets and IDR. A frame-oriented source can
+ * submit the same format without an RTSP session or a second frame queue.
+ * Never borrow the previous lens's SPS/PPS to fill an incomplete IDR. */
+static int classify_annexb(const uint8_t *au, size_t n)
+{
+    if (!au || n<5 || n>AU_MAX) return -1;
+    bool sps=false, pps=false;
+    unsigned zeros=0;
+    bool started=false;
+    for (size_t i=0; i<n; ++i) {
+        if (!au[i]) { ++zeros; continue; }
+        if (zeros>=2 && au[i]==1) {
+            if (n-i<3 || (au[i+1]&0x80)) return -1;
+            unsigned type=au[++i]&31;
+            if (!type || type>23) return -1;
+            started=true;
+            if (type==7) { sps=true; pps=false; }
+            if (type==8 && sps) pps=true;
+            if (type==5) return sps && pps ? 1 : 0;
+            if (type>=1 && type<=4) return 0;
+        } else if (!started) return -1;
+        zeros=0;
+    }
+    return started ? 0 : -1;
+}
+
+int bb_keyframe_push(bb_video_t *v, const uint8_t *au, size_t n)
+{
+    if (!v || !v->r8 || bb_r8_cancelled()) return -1;
+    int kind=classify_annexb(au,n);
+    if (kind<=0) return kind;
+    return bb_video_input(v,au,n,true)==0 ? 1 : -1;
+}
+
+static bool r8_idr(void *v,uint8_t *au,size_t n)
+{
+    return bb_keyframe_push(v,au,n)==1;
+}
+
 const char *bb_r8_run(esp_tls_t *tls,const char *ip,const char *code,bb_publish_fn publish,bool h3c)
 {
-    bb_video_t *v=bb_video_create(publish);
+    bb_video_t *v=bb_keyframe_open(publish,h3c);
     if(!v)return "相机内存不足";
-    v->r8=true; v->thumbnail=true; v->h3c=h3c;
     extern void *bb_font_scratch(void);
     uint8_t *bank=bb_font_scratch();
     _Static_assert(AU_MAX<=284084, "RTSP staging overflow");
     r9_stream_t stream={tls,v,r8_clock(),NULL};
-    bb_error=bb_width=bb_height=bb_refs=0;
     panel_io io={
         .conn=&stream, .read=r8_rx, .write=r8_tx, .millis=r8_clock,
         .decoder=v, .decode=r8_idr, .keyframes_only=true,

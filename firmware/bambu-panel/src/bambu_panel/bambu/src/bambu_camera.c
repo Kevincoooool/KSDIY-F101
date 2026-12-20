@@ -7,6 +7,7 @@
  */
 
 #include "bambu_camera.h"
+#include "bambu_job_cover.h"
 
 
 
@@ -545,7 +546,14 @@ static void worker_task(void *arg)
     unsigned backoff_ms = sess.rtsp?500:2000;
     unsigned failed_sessions = 0;
 
-
+    /* Cover HTTPS/FTPS and Cedar cannot share the remaining heap. Drain on
+     * this worker, never on the UI thread that releases the download slot.
+     * Stop wakes the wait. Keep priority across retries and lens changes. */
+    if (sess.r8) {
+        set_status(BAMBU_CAM_CONNECTING, "正在连接摄像头…");
+        while (sess.gen == s_gen && !bambu_job_cover_reserve_video())
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+    }
 
     while (sess.gen == s_gen) {
 
@@ -592,6 +600,7 @@ static void worker_task(void *arg)
 
     }
 
+    if (sess.r8) bambu_job_cover_release_video();
     taskENTER_CRITICAL();
     s_worker = NULL;
     taskEXIT_CRITICAL();

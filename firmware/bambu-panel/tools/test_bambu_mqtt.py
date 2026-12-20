@@ -70,7 +70,36 @@ int main(void){
  const char *expected_query="{\"pushing\":{\"sequence_id\":\"1\",\"command\":\"pushall\",\"version\":1,\"push_target\":1}}";
  assert(qos==0&&!retained&&length==(int)strlen(expected_query)&&!memcmp(payload,expected_query,length));
  assert(name.lenstring.len==(int)strlen(expected_topic) && !memcmp(name.lenstring.data,expected_topic,name.lenstring.len));
- free(captured.bytes); c.read_only=false;
+ free(captured.bytes);
+ const char *sn="32X000000000001";
+ assert(f101_mqtt_switch_h3c(&c,sn,3,41)<0);
+ assert(f101_mqtt_switch_h3c(&c,sn,6,41)<0);
+ assert(f101_mqtt_switch_h3c(&c,"32X0000000000/#",4,41)<0);
+ assert(f101_mqtt_switch_h3c(&c,"20P000000000001",4,41)<0);
+ c.insecure=true;assert(f101_mqtt_switch_h3c(&c,sn,4,41)<0);c.insecure=false;
+ c.port=1883;assert(f101_mqtt_switch_h3c(&c,sn,4,41)<0);c.port=8883;
+ strcpy(c.host,"127.0.0.1");assert(f101_mqtt_switch_h3c(&c,sn,4,41)<0);strcpy(c.host,"cn.mqtt.bambulab.com");
+ assert(f101_mqtt_switch_h3c(&c,"32X0000000000000/#",4,41)<0);
+ assert(f101_mqtt_switch_h3c(&c,"32X00000000000001",4,41)<0);
+ assert(f101_mqtt_switch_h3c(&c,"32X0000000000000001",4,41)<0);
+ assert(f101_mqtt_switch_h3c(&c,"20P000000000000001",4,41)<0);
+ for(int extended=0;extended<2;extended++){
+   sn=extended?"32X000000000000001":"32X000000000001";
+   for(int target=5;target>=4;--target){
+     assert(f101_mqtt_switch_h3c(&c,sn,target,41)>0);
+     assert(MQTTDeserialize_publish(&dup,&qos,&retained,&id,&name,&payload,&length,captured.bytes,captured.length));
+     char route[64]; snprintf(route,sizeof(route),"device/%s/request",sn);
+     assert(name.lenstring.len==(int)strlen(route)&&!memcmp(name.lenstring.data,route,strlen(route)));
+     char msg[180];
+     int len=snprintf(msg,sizeof(msg),"{\"camera\":{\"command\":\"change_liveview_cam_idx\",\"sequence_id\":\"41\",\"camera_id\":%d,\"peer_name\":\"studio\",\"version\":1}}",target);
+     assert(!dup&&!qos&&!retained&&len==length&&!memcmp(payload,msg,len));
+     free(captured.bytes);
+   }
+ }
+ queue_ready=0;assert(f101_mqtt_switch_h3c(&c,sn,4,41)<0);queue_ready=1;
+ c.connected=false;assert(f101_mqtt_switch_h3c(&c,sn,4,41)<0);c.connected=true;
+ c.read_only=false;assert(f101_mqtt_switch_h3c(&c,sn,4,41)<0);
+ puts("PASS H3C cloud MQTT camera-only publish, both directions and transport guards");
  assert(f101_mqtt_request_bambu_snapshot(&c,"TEST")<0);
  puts("PASS: cloud snapshot encodes only fixed pushall on the exact non-retained topic; generic cloud publish denied");
  queue_ready=0;assert(esp_mqtt_client_publish(&c,"t","x",1,0,0)<0);c.connected=false;assert(esp_mqtt_client_publish(&c,"t","x",1,0,0)<0);
@@ -78,4 +107,4 @@ int main(void){
 }
 ''')
  sources=[A/'codec'/(n+'.c') for n in ['MQTTConnectClient','MQTTDeserializePublish','MQTTSerializePublish','MQTTSubscribeClient','MQTTPacket']]
- run(flags+['-I'+str(d),'-I'+str(A/'port'),'-I'+str(M/'include/MQTTPacket'),'-I'+str(M/'MQTTPacket'),d/'mqtt_test.c']+sources+['-Wl,--gc-sections','-o',d/'mqtt_test']);run([d/'mqtt_test'])
+ run(flags+['-I'+str(A/'bambu/include'),A/'bambu/src/bambu_model.c','-I'+str(d),'-I'+str(A/'port'),'-I'+str(M/'include/MQTTPacket'),'-I'+str(M/'MQTTPacket'),d/'mqtt_test.c']+sources+['-Wl,--gc-sections','-o',d/'mqtt_test']);run([d/'mqtt_test'])
