@@ -32,7 +32,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (d/'tile.inc').write_text(pool[pool.index('static void *tile;'):pool.index('static void *pool_alloc')]+
         extract(adapter,'void *panel_tile_buffer(')+extract(adapter,'static void pool_detach('))
     (d/'decoder.inc').write_text(extract(video,'static void close_decoder(')+
-        vs[vs.index('static bool h3c_secondary'):vs.index('    info.eCodecFormat')])
+        vs[vs.index('static bool birdseye_geometry'):vs.index('    info.eCodecFormat')])
     (d/'input.inc').write_text(vs[vs.index('    if ((!v->dec'):vs.index('    char *buf=NULL')])
     for test in ('receive','tile','switch'):
         run(test,(h3c/(test+'.c')).read_text())

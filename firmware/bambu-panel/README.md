@@ -7,11 +7,13 @@
 | 屏上切换应用（AB1） | 0.4.28 | [bootA 和 bootB 各 7 MiB](config/sys_partition_bambu_ab1_nor.fex) |
 | 普通版 | 0.4.18 | [单应用 NOR](config/sys_partition_bambu_nor.fex) |
 
-## H3C 中国区账号切镜与预览内存
+## H3C / P3C 中国区账号切镜与预览内存
 
-在中国区账号下选中 H3C，打开相机页即可切换主摄和鸟瞰摄像头。切镜通过账号 MQTT 发送，画面仍依赖局域网 RTSPS 或已配置的 Bambuddy。仅登录账号且离开局域网时，切镜成功也可能没有画面。
+在中国区账号下选中 H3C 或 P3C 后，打开相机页。单摄设备隐藏切镜按钮，只有打印机上报主摄 4 和鸟瞰摄像头 5 且当前镜头有效时，才能通过账号切镜。切镜通过账号 MQTT 发送，画面仍依赖局域网 RTSPS 或已配置的 Bambuddy。仅登录账号且离开局域网时，切镜成功也可能没有画面。
 
-屏幕校验选机、机型、订阅和双摄状态，只允许在镜头 4 和 5 之间切换。收到目标镜头状态后才结束等待，8 秒内未收到确认会提示用户。普通云端消息发布仍被禁用。X2D 和 H3C 预览期间会暂停新封面下载，等待在途下载释放内存后再启动视频，避免 Cedar 初始化时与封面争用内存。
+屏幕校验选机、机型、订阅和双摄状态，只允许在镜头 4 和 5 之间切换。收到目标镜头状态后才结束等待，8 秒内未收到确认会提示用户。普通云端消息发布仍被禁用。X2D、H3C 和 P3C 预览期间会暂停新封面下载，等待在途下载释放内存后再启动视频，避免 Cedar 初始化时与封面争用内存。
+
+P3C 支持识别 `P3C`、`N11` 和以 `331` 开头的 15 位或 18 位编号。P3C 目前只有离线回归，未验证实机上报的镜头编号、画面尺寸和切换耗时。解码器按实际码流参数重建，常规画面上限为 1920×1088，另支持 1632×1224 的鸟瞰画面。未放开更高分辨率的内存限制。
 
 在本目录用 Linux 主机执行回归测试，`F101_SDK` 指向包含 `lichee` 的 SDK v1.2 根目录。
 
@@ -20,6 +22,7 @@ export F101_SDK=/path/to/sdk
 python3 tools/test_bambu_cover.py
 python3 tools/test_bambu_cloud_lens.py
 python3 tools/test_bambu_mqtt.py
+python3 tools/test_bambu_p2s.py
 python3 tools/test_bambu_keyframe.py
 python3 tools/test_bambu_r9.py
 ```

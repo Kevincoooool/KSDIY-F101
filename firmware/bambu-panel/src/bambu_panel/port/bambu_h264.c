@@ -26,7 +26,7 @@ struct bb_video {
     bb_publish_fn publish;
     int64_t last;
     unsigned decoded,converted,published,empty;
-    bool thumbnail, r8, h3c;
+    bool thumbnail, r8, birdseye;
 
 };
 
@@ -63,11 +63,11 @@ unsigned bb_idr_alias_credit(void)
     unsigned frame=((bb_width+31u)&~31u)*((bb_height+31u)&~31u)*3u/2u;
     return frame*(bb_refs+1u);
 }
-/* H3C secondary is cropped from 1632x1232 and stored in 1248 MB32 rows.
+/* The 1632x1224 stream needs 1248 MB32 rows after alignment.
  * Keep the extended height limited to the observed keyframe stream. */
-static bool h3c_secondary(const bb_video_t *v,unsigned w,unsigned h)
+static bool birdseye_geometry(const bb_video_t *v,unsigned w,unsigned h)
 {
-    return v->h3c && w==1632 && h==1224;
+    return v->birdseye && w==1632 && h==1224;
 }
 static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
 {
@@ -75,7 +75,7 @@ static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
     unsigned refs=0;
     bb_error=1;
     if (!osmo_h264_sps(au,len,&info.nWidth,&info.nHeight,&refs))return false;
-    /* H3C changes SPS in-band. Keep the worker and the first new IDR. */
+    /* A lens switch can change SPS in-band. Keep the worker and the first new IDR. */
     if(v->dec){
         if(bb_width==(unsigned)info.nWidth && bb_height==(unsigned)info.nHeight && bb_refs==refs){
             bb_error=0;
@@ -86,7 +86,7 @@ static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
     }
     bb_width=info.nWidth;bb_height=info.nHeight;bb_refs=refs;
     bb_error=2;
-    if(info.nWidth<16 || info.nWidth>1920 || info.nHeight<16 || (info.nHeight>1088 && !h3c_secondary(v,info.nWidth,info.nHeight)))return false;
+    if(info.nWidth<16 || info.nWidth>1920 || info.nHeight<16 || (info.nHeight>1088 && !birdseye_geometry(v,info.nWidth,info.nHeight)))return false;
     info.eCodecFormat=VIDEO_CODEC_FORMAT_H264;
     info.nFrameRate=25;
     info.bIsFramePackage=1;
@@ -137,7 +137,7 @@ static bool present(bb_video_t *v,VideoPicture *pic)
     unsigned pitch=pic->nLineStride;
     /* Native 4:2:0 MB32: both planes are independently rounded to tile rows. */
     unsigned rows=pic->nHeight;
-    unsigned max_rows=h3c_secondary(v,bb_width,bb_height) && pitch==1632 ? 1248 : 1088;
+    unsigned max_rows=birdseye_geometry(v,bb_width,bb_height) && pitch==1632 ? 1248 : 1088;
     if(tiled && v->r8 && tile && ((void *)pic->pData0!=tile || (unsigned)pic->nBufSize>tile_bytes))
         return false;
     if (tiled && (!pitch || pitch>1920 || pitch%32 || !rows || rows>max_rows || rows%32 ||
@@ -192,7 +192,7 @@ static bool present(bb_video_t *v,VideoPicture *pic)
 int bb_video_input(void *ctx,const uint8_t *au,size_t n,bool idr)
 {
     bb_video_t *v=ctx;
-    if ((!v->dec || (v->h3c && idr)) && (!idr || !open_decoder(v,au,n))) return -1;
+    if ((!v->dec || (v->birdseye && idr)) && (!idr || !open_decoder(v,au,n))) return -1;
     if (v->thumbnail && !idr) return 0;
     char *buf=NULL,*ring=NULL;
     int size=0,tail=0;
@@ -247,7 +247,7 @@ typedef struct {
     panel_io *io;
 } r9_stream_t;
 static uint32_t lens_tick;
-void bb_h3c_switch_started(void)
+void bb_lens_switch_started(void)
 {
     __atomic_store_n(&lens_tick,r8_clock(),__ATOMIC_RELAXED);
 }
@@ -256,8 +256,8 @@ static int r8_rx(void *t,void *p,size_t n)
     r9_stream_t *stream=t;
     bb_video_t *v=stream->video;
     uint32_t start=v->published?(uint32_t)(v->last/1000):r8_clock();
-    bool h3c=v->published && v->h3c;
-    bool alive=h3c && stream->io->probe_ok;
+    bool birdseye=v->published && v->birdseye;
+    bool alive=birdseye && stream->io->probe_ok;
     unsigned limit=v->published?3000:8000;
     if(alive){
         /* Bound even a successful PLAY with no subsequent IDR. */
@@ -272,17 +272,17 @@ static int r8_rx(void *t,void *p,size_t n)
         unsigned elapsed=now-tick;
         /* Only until the next published picture. Do not cut a keyframe
            in flight just because the previous picture was already old. */
-        bool pending=h3c && tick && elapsed<age;
+        bool pending=birdseye && tick && elapsed<age;
         /* The old picture can be almost 3 s old when a switch starts.
            Finish receiving a returning burst, bounded from the last picture. */
         unsigned deadline=limit;
-        if(h3c && !alive && silent<900 && age>=2700)deadline=4000;
+        if(birdseye && !alive && silent<900 && age>=2700)deadline=4000;
         if(age>=deadline || (alive && silent>=1200) || (!alive && ((pending && elapsed>=1200 && silent>=900) ||
-                                    (h3c && silent>=1500)))){
+                                    (birdseye && silent>=1500)))){
             printf("[rx] timeout frame=%u silent=%u switch=%u\n",age,silent,pending?elapsed:0);
             return -1;
         }
-        if(h3c && !alive && stream->io->allow_probe && silent>=600)
+        if(birdseye && !alive && stream->io->allow_probe && silent>=600)
             return PANEL_IDLE;
         unsigned left=deadline-age;
         unsigned poll=v->published?300:3000;
@@ -300,14 +300,14 @@ static int r8_tx(void *t,const void *p,size_t n)
 {
     return esp_tls_conn_write(((r9_stream_t *)t)->tls,p,n);
 }
-bb_video_t *bb_keyframe_open(bb_publish_fn publish, bool h3c)
+bb_video_t *bb_keyframe_open(bb_publish_fn publish, bool birdseye)
 {
     if (!publish) return NULL;
     bb_video_t *v=bb_video_create(publish);
     if (!v) return NULL;
     v->r8=true;
     v->thumbnail=true;
-    v->h3c=h3c;
+    v->birdseye=birdseye;
     bb_error=bb_width=bb_height=bb_refs=0;
     return v;
 }
@@ -351,9 +351,9 @@ static bool r8_idr(void *v,uint8_t *au,size_t n)
     return bb_keyframe_push(v,au,n)==1;
 }
 
-const char *bb_r8_run(esp_tls_t *tls,const char *ip,const char *code,bb_publish_fn publish,bool h3c)
+const char *bb_r8_run(esp_tls_t *tls,const char *ip,const char *code,bb_publish_fn publish,bool birdseye)
 {
-    bb_video_t *v=bb_keyframe_open(publish,h3c);
+    bb_video_t *v=bb_keyframe_open(publish,birdseye);
     if(!v)return "相机内存不足";
     extern void *bb_font_scratch(void);
     uint8_t *bank=bb_font_scratch();

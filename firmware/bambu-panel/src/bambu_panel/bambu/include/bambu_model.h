@@ -42,6 +42,12 @@ bool bambu_model_supports_chamber(bambu_model_t model);
 
 /** P1/A1 等：LAN TLS TCP 6000 推送 JPEG（非 RTSP） */
 bool bambu_model_camera_rtsp(bambu_model_t model);
+
+/* Model capability only. The optional camera must be reported at runtime. */
+static inline bool bambu_model_supports_birdseye(bambu_model_t model)
+{
+    return model == BAMBU_MODEL_H3C || model == BAMBU_MODEL_P3C;
+}
 bool bambu_model_camera_tcp_jpeg(bambu_model_t model);
 
 bambu_model_t bambu_model_from_nvs(uint8_t stored);

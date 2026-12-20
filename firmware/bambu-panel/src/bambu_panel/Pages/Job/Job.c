@@ -68,15 +68,15 @@ static void on_switch_lens(lv_event_t *event)
     int target=s_job.displayed_target;
     if(s_job.switching || !s_job.lens_serial[0] || target<0)return;
     const char *serial=ui_bambu_media_cloud_serial();
-    bool h3c=s_job.cloud_lens;
+    bool birdseye=s_job.cloud_lens;
     esp_err_t rc=ESP_ERR_INVALID_STATE;
-    if(h3c){
+    if(birdseye){
         if(serial && !strcmp(serial,s_job.lens_serial))
-            rc=bambu_cloud_switch_h3c(serial,target);
+            rc=bambu_cloud_switch_lens(serial,target);
     }else{
         bambu_lan_config_t cfg={0};
         if(ui_bambu_copy_media_config(serial,&cfg) && !strcmp(cfg.serial,s_job.lens_serial)){
-            h3c=cfg.model==BAMBU_MODEL_H3C;
+            birdseye=bambu_model_supports_birdseye(cfg.model);
             rc=bambu_service_switch_view(s_job.lens_serial,target);
         }
         memset(&cfg,0,sizeof(cfg));
@@ -85,9 +85,9 @@ static void on_switch_lens(lv_event_t *event)
         ui_bambu_command_result(rc,"切换镜头");
         return;
     }
-    if(h3c){
-        extern void bb_h3c_switch_started(void) __attribute__((weak));
-        if(bb_h3c_switch_started)bb_h3c_switch_started();
+    if(birdseye){
+        extern void bb_lens_switch_started(void) __attribute__((weak));
+        if(bb_lens_switch_started)bb_lens_switch_started();
     }
     s_job.switching=true;
     s_job.requested_lens=target;
@@ -95,8 +95,10 @@ static void on_switch_lens(lv_event_t *event)
     set_enabled(s_job.lens_btn,false);
 }
 
-static void job_lens(const char *serial, bool cloud)
+static void job_lens(const char *cloud_serial, const char *lan_serial)
 {
+    bool cloud=bambu_model_supports_birdseye(bambu_model_from_serial(cloud_serial));
+    const char *serial=cloud ? cloud_serial : lan_serial;
     bb_liveview_t cam={0};
     if(!serial || strcmp(s_job.lens_serial,serial) || cloud!=s_job.cloud_lens)
         s_job.switching=false;
@@ -105,7 +107,7 @@ static void job_lens(const char *serial, bool cloud)
     s_job.cloud_lens=cloud;
     bool connected=serial && *serial && (cloud ? bambu_cloud_liveview(serial,&cam)
                                               : bambu_service_liveview(serial,&cam));
-    int target=cloud ? bambu_cloud_h3c_target(&cam) : bb_next_camera(&cam);
+    int target=cloud ? bambu_cloud_lens_target(&cam) : bb_next_camera(&cam);
     s_job.displayed_target=target;
     if(s_job.switching){
         if(connected && cam.have_current && cam.current==s_job.requested_lens)
@@ -185,8 +187,7 @@ static uint32_t job_update_preview(void)
         configure = true;
     }
     /* Cloud control does not require a LAN media address or an open stream. */
-    bool cloud_lens=serial && bambu_model_from_serial(serial)==BAMBU_MODEL_H3C;
-    job_lens(cloud_lens ? serial : lens_serial,cloud_lens);
+    job_lens(serial,lens_serial);
     lv_obj_set_flag(s_job.view.btn_connect, LV_OBJ_FLAG_HIDDEN,
                     !configure || s_job.view.fullscreen);
     memset(&cfg, 0, sizeof(cfg));

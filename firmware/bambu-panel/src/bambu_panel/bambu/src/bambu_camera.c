@@ -2,7 +2,7 @@
 
  * Bambu LAN camera — TCP/TLS JPEG stream (OpenBambuAPI video.md, port 6000).
 
- * P1/A1 use JPEG. X2D and P2S use RTSPS interleaved H.264 on port 322.
+ * P1/A1 use JPEG. X2D, P2S, H3C and P3C use RTSPS interleaved H.264 on port 322.
 
  */
 
@@ -93,7 +93,7 @@ typedef struct {
     char tls_error[80];
 
     uint32_t gen;
-    bool rtsp, r8, h3c;
+    bool rtsp, r8, birdseye;
     const char *reason;
 
 } cam_sess_t;
@@ -433,7 +433,7 @@ static esp_err_t stream_session(cam_sess_t *sess)
                 esp_tls_conn_destroy(tls);
                 return ESP_ERR_TIMEOUT;
             }
-            sess->reason=bb_r8_run(tls,sess->printer_ip,sess->access_code,publish_video,sess->h3c);
+            sess->reason=bb_r8_run(tls,sess->printer_ip,sess->access_code,publish_video,sess->birdseye);
         } else sess->reason=bb_rtsp_run(tls,sess->printer_ip,sess->access_code,publish_video);
         esp_tls_conn_destroy(tls);
         return ESP_FAIL;
@@ -680,7 +680,8 @@ static esp_err_t start_session_locked(const bambu_lan_config_t *cfg)
     if (!stop_session_locked()) return ESP_ERR_TIMEOUT;
     bool a1 = cfg->model == BAMBU_MODEL_A1 || cfg->model == BAMBU_MODEL_A1_MINI;
     bool rtsp = bambu_model_camera_rtsp(cfg->model);
-    bool r8 = cfg->model == BAMBU_MODEL_X2D || cfg->model == BAMBU_MODEL_H3C;
+    bool birdseye = bambu_model_supports_birdseye(cfg->model);
+    bool r8 = cfg->model == BAMBU_MODEL_X2D || birdseye;
     if (r8 && !cfg->serial[0]) {
         set_status(BAMBU_CAM_ERROR, "请检查打印机序列号");
         return ESP_ERR_INVALID_ARG;
@@ -702,7 +703,7 @@ static esp_err_t start_session_locked(const bambu_lan_config_t *cfg)
     strlcpy(s_worker_sess.printer_ip, cfg->printer_ip, sizeof(s_worker_sess.printer_ip));
     strlcpy(s_worker_sess.access_code, cfg->access_code, sizeof(s_worker_sess.access_code));
     s_worker_sess.r8 = r8;
-    s_worker_sess.h3c = cfg->model == BAMBU_MODEL_H3C;
+    s_worker_sess.birdseye = birdseye;
     if (cfg->verify_printer || r8)
         strlcpy(s_worker_sess.expected_serial, cfg->serial, sizeof(s_worker_sess.expected_serial));
     s_worker_sess.gen = s_gen;

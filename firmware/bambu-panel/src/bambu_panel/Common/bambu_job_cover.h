@@ -24,7 +24,7 @@ void bambu_job_cover_destroy(bambu_job_cover_t *c);
 void bambu_job_cover_cancel(bambu_job_cover_t *c);
 void bambu_job_cover_set_standby(bool standby);
 
-/* Single X2D/H3C worker. A cancelled download still owns its memory until released. */
+/* Single X2D/H3C/P3C worker. A cancelled download still owns its memory until released. */
 bool bambu_job_cover_reserve_video(void);
 void bambu_job_cover_release_video(void);
 

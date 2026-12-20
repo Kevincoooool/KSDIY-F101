@@ -331,9 +331,9 @@ int f101_mqtt_request_bambu_snapshot(esp_mqtt_client_handle_t c, const char *ser
     return send_bambu_request(c, serial, query);
 }
 
-int f101_mqtt_switch_h3c(esp_mqtt_client_handle_t c, const char *serial, int target, uint32_t sequence)
+int f101_mqtt_switch_lens(esp_mqtt_client_handle_t c, const char *serial, int target, uint32_t sequence)
 {
-    if (bambu_model_from_serial(serial) != BAMBU_MODEL_H3C ||
+    if (!bambu_model_supports_birdseye(bambu_model_from_serial(serial)) ||
         (target != 4 && target != 5)) return -1;
     char body[160];
     int n = snprintf(body, sizeof(body),

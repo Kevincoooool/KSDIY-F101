@@ -172,15 +172,14 @@ bambu_model_t bambu_model_from_serial(const char *serial)
 {
     if (!serial) return BAMBU_MODEL_OTHER;
     size_t len = strlen(serial);
-    /* The H3C account catalog also reports 18-character 32X identifiers. */
-    if (len != 15 && !(len == 18 && !strncasecmp(serial, "32X", 3)))
-        return BAMBU_MODEL_OTHER;
+    if (len != 15 && len != 18) return BAMBU_MODEL_OTHER;
     for (const char *p = serial; *p; ++p)
         if (!isalnum((unsigned char)*p)) return BAMBU_MODEL_OTHER;
-    if (!strncasecmp(serial, "22E", 3)) return BAMBU_MODEL_P2S;
-    if (!strncasecmp(serial, "20P", 3)) return BAMBU_MODEL_X2D;
     if (!strncmp(serial, "331", 3)) return BAMBU_MODEL_P3C;
     if (!strncasecmp(serial, "32X", 3)) return BAMBU_MODEL_H3C;
+    if (len != 15) return BAMBU_MODEL_OTHER;
+    if (!strncasecmp(serial, "22E", 3)) return BAMBU_MODEL_P2S;
+    if (!strncasecmp(serial, "20P", 3)) return BAMBU_MODEL_X2D;
     return BAMBU_MODEL_OTHER;
 }
 

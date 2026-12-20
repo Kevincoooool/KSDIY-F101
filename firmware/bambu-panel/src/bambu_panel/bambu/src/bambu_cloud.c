@@ -1032,7 +1032,7 @@ bool bambu_cloud_liveview(const char *serial, bb_liveview_t *out)
     return ok;
 }
 
-int bambu_cloud_h3c_target(const bb_liveview_t *cam)
+int bambu_cloud_lens_target(const bb_liveview_t *cam)
 {
     if (!cam || !cam->have_current || cam->count != 2 ||
         cam->ready == BB_CAM_RELEASED || cam->ready == BB_CAM_ABSENT) return -1;
@@ -1041,17 +1041,18 @@ int bambu_cloud_h3c_target(const bb_liveview_t *cam)
     return cam->current == 4 ? 5 : cam->current == 5 ? 4 : -1;
 }
 
-esp_err_t bambu_cloud_switch_h3c(const char *serial, int target)
+esp_err_t bambu_cloud_switch_lens(const char *serial, int target)
 {
     static uint32_t sequence = 20000;
     if (!lock || !serial || (target != 4 && target != 5)) return ESP_ERR_INVALID_ARG;
     xSemaphoreTake(lock, portMAX_DELAY);
     esp_err_t rc = ESP_ERR_INVALID_STATE;
     const bb_liveview_t *cam = liveview_locked(serial);
-    if (mqtt && !view.busy && bambu_cloud_h3c_target(cam) == target &&
-        bambu_model_from_serial(serial) == BAMBU_MODEL_H3C &&
-        bambu_model_from_devmodel(devices[view.selected].model) == BAMBU_MODEL_H3C) {
-        rc = f101_mqtt_switch_h3c(mqtt, serial, target, ++sequence) > 0 ? ESP_OK : ESP_FAIL;
+    bambu_model_t model = bambu_model_from_serial(serial);
+    if (mqtt && !view.busy && bambu_cloud_lens_target(cam) == target &&
+        bambu_model_supports_birdseye(model) &&
+        bambu_model_from_devmodel(devices[view.selected].model) == model) {
+        rc = f101_mqtt_switch_lens(mqtt, serial, target, ++sequence) > 0 ? ESP_OK : ESP_FAIL;
     }
     xSemaphoreGive(lock);
     return rc;

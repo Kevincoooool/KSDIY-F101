@@ -72,21 +72,25 @@ int main(void){
  assert(name.lenstring.len==(int)strlen(expected_topic) && !memcmp(name.lenstring.data,expected_topic,name.lenstring.len));
  free(captured.bytes);
  const char *sn="32X000000000001";
- assert(f101_mqtt_switch_h3c(&c,sn,3,41)<0);
- assert(f101_mqtt_switch_h3c(&c,sn,6,41)<0);
- assert(f101_mqtt_switch_h3c(&c,"32X0000000000/#",4,41)<0);
- assert(f101_mqtt_switch_h3c(&c,"20P000000000001",4,41)<0);
- c.insecure=true;assert(f101_mqtt_switch_h3c(&c,sn,4,41)<0);c.insecure=false;
- c.port=1883;assert(f101_mqtt_switch_h3c(&c,sn,4,41)<0);c.port=8883;
- strcpy(c.host,"127.0.0.1");assert(f101_mqtt_switch_h3c(&c,sn,4,41)<0);strcpy(c.host,"cn.mqtt.bambulab.com");
- assert(f101_mqtt_switch_h3c(&c,"32X0000000000000/#",4,41)<0);
- assert(f101_mqtt_switch_h3c(&c,"32X00000000000001",4,41)<0);
- assert(f101_mqtt_switch_h3c(&c,"32X0000000000000001",4,41)<0);
- assert(f101_mqtt_switch_h3c(&c,"20P000000000000001",4,41)<0);
- for(int extended=0;extended<2;extended++){
-   sn=extended?"32X000000000000001":"32X000000000001";
+ assert(f101_mqtt_switch_lens(&c,sn,3,41)<0);
+ assert(f101_mqtt_switch_lens(&c,sn,6,41)<0);
+ assert(f101_mqtt_switch_lens(&c,"32X0000000000/#",4,41)<0);
+ assert(f101_mqtt_switch_lens(&c,"20P000000000001",4,41)<0);
+ c.insecure=true;assert(f101_mqtt_switch_lens(&c,sn,4,41)<0);c.insecure=false;
+ c.port=1883;assert(f101_mqtt_switch_lens(&c,sn,4,41)<0);c.port=8883;
+ strcpy(c.host,"127.0.0.1");assert(f101_mqtt_switch_lens(&c,sn,4,41)<0);strcpy(c.host,"cn.mqtt.bambulab.com");
+ assert(f101_mqtt_switch_lens(&c,"32X0000000000000/#",4,41)<0);
+ assert(f101_mqtt_switch_lens(&c,"32X00000000000001",4,41)<0);
+ assert(f101_mqtt_switch_lens(&c,"32X0000000000000001",4,41)<0);
+ assert(f101_mqtt_switch_lens(&c,"20P000000000000001",4,41)<0);
+ assert(f101_mqtt_switch_lens(&c,"3310000000000000/#",4,41)<0);
+ const char *serials[]={"32X000000000001","32X000000000000001","331000000000001","331000000000000001"};
+ for(size_t i=0;i<sizeof(serials)/sizeof(serials[0]);i++){
+   sn=serials[i];
+   assert(f101_mqtt_switch_lens(&c,sn,3,41)<0);
+   assert(f101_mqtt_switch_lens(&c,sn,6,41)<0);
    for(int target=5;target>=4;--target){
-     assert(f101_mqtt_switch_h3c(&c,sn,target,41)>0);
+     assert(f101_mqtt_switch_lens(&c,sn,target,41)>0);
      assert(MQTTDeserialize_publish(&dup,&qos,&retained,&id,&name,&payload,&length,captured.bytes,captured.length));
      char route[64]; snprintf(route,sizeof(route),"device/%s/request",sn);
      assert(name.lenstring.len==(int)strlen(route)&&!memcmp(name.lenstring.data,route,strlen(route)));
@@ -96,10 +100,10 @@ int main(void){
      free(captured.bytes);
    }
  }
- queue_ready=0;assert(f101_mqtt_switch_h3c(&c,sn,4,41)<0);queue_ready=1;
- c.connected=false;assert(f101_mqtt_switch_h3c(&c,sn,4,41)<0);c.connected=true;
- c.read_only=false;assert(f101_mqtt_switch_h3c(&c,sn,4,41)<0);
- puts("PASS H3C cloud MQTT camera-only publish, both directions and transport guards");
+ queue_ready=0;assert(f101_mqtt_switch_lens(&c,sn,4,41)<0);queue_ready=1;
+ c.connected=false;assert(f101_mqtt_switch_lens(&c,sn,4,41)<0);c.connected=true;
+ c.read_only=false;assert(f101_mqtt_switch_lens(&c,sn,4,41)<0);
+ puts("PASS P3C/H3C cloud MQTT camera-only publish, both directions and transport guards");
  assert(f101_mqtt_request_bambu_snapshot(&c,"TEST")<0);
  puts("PASS: cloud snapshot encodes only fixed pushall on the exact non-retained topic; generic cloud publish denied");
  queue_ready=0;assert(esp_mqtt_client_publish(&c,"t","x",1,0,0)<0);c.connected=false;assert(esp_mqtt_client_publish(&c,"t","x",1,0,0)<0);
