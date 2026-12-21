@@ -681,7 +681,8 @@ static esp_err_t start_session_locked(const bambu_lan_config_t *cfg)
     bool a1 = cfg->model == BAMBU_MODEL_A1 || cfg->model == BAMBU_MODEL_A1_MINI;
     bool rtsp = bambu_model_camera_rtsp(cfg->model);
     bool birdseye = bambu_model_supports_birdseye(cfg->model);
-    bool r8 = cfg->model == BAMBU_MODEL_X2D || birdseye;
+    /* P3C uses regular RTSPS with birdseye geometry, as in 0.4.30. */
+    bool r8 = cfg->model == BAMBU_MODEL_X2D || cfg->model == BAMBU_MODEL_H3C;
     if (r8 && !cfg->serial[0]) {
         set_status(BAMBU_CAM_ERROR, "请检查打印机序列号");
         return ESP_ERR_INVALID_ARG;
