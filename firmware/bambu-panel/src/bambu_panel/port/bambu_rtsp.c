@@ -289,7 +289,7 @@ static bool describe(link_t_bb *s,char *sdp)
 }
 
 volatile unsigned bb_units,bb_drop_count;
-static const char *play(link_t_bb *s,bb_publish_fn publish)
+static const char *play(link_t_bb *s,bb_publish_fn publish,bool dual)
 {
     char *body=NULL;
     int rc=transact(s,"DESCRIBE",s->uri,"Accept: application/sdp\r\n",&body);
@@ -332,7 +332,7 @@ static const char *play(link_t_bb *s,bb_publish_fn publish)
     _Static_assert(BB_MAX_AU+65536<=284084,"AU exceeds scratch tail");
     s->rtp.au=scratch?scratch+1433600:malloc(BB_MAX_AU);
     uint8_t *pkt=scratch?s->rtp.au+BB_MAX_AU:malloc(65536);
-    bb_video_t *video=s->rtp.au && pkt ? bb_video_create(publish) : NULL;
+    bb_video_t *video=s->rtp.au && pkt ? bb_video_create(publish,dual) : NULL;
     const char *error=video?"摄像头连接中断":"相机内存不足";
     int64_t ping=esp_timer_get_time(),last=ping;
     while (video && !f101_tls_cancelled(s->tls)) {
@@ -376,13 +376,13 @@ static const char *play(link_t_bb *s,bb_publish_fn publish)
     return error;
 }
 
-const char *bb_rtsp_run(esp_tls_t *tls,const char *ip,const char *code,bb_publish_fn publish)
+const char *bb_rtsp_run(esp_tls_t *tls,const char *ip,const char *code,bb_publish_fn publish,bool dual)
 {
     link_t_bb *s=calloc(1,sizeof(*s));
     if (!s) return "相机内存不足";
     s->tls=tls;s->code=code;
     snprintf(s->uri,sizeof(s->uri),"rtsps://%s:322/streaming/live/1",ip);
-    const char *reason=play(s,publish);
+    const char *reason=play(s,publish,dual);
     free(s);
     return reason;
 }

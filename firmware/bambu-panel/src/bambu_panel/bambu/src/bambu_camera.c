@@ -434,7 +434,7 @@ static esp_err_t stream_session(cam_sess_t *sess)
                 return ESP_ERR_TIMEOUT;
             }
             sess->reason=bb_r8_run(tls,sess->printer_ip,sess->access_code,publish_video,sess->birdseye);
-        } else sess->reason=bb_rtsp_run(tls,sess->printer_ip,sess->access_code,publish_video);
+        } else sess->reason=bb_rtsp_run(tls,sess->printer_ip,sess->access_code,publish_video,sess->birdseye);
         esp_tls_conn_destroy(tls);
         return ESP_FAIL;
     }

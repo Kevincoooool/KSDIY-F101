@@ -186,7 +186,7 @@ const i18n_dict_entry_t g_app_i18n_entries[] = {
     { LV_SYMBOL_WIFI " 连接",           LV_SYMBOL_WIFI " Connect" },
     { "息屏", "Screen off" },
     { "自动息屏", "Screen timeout" },
-    { "从不\n30 秒\n1 分钟\n3 分钟\n5 分钟", "Never\n30 seconds\n1 minute\n3 minutes\n5 minutes" },
+    { "从不\n30 秒\n1 分钟\n3 分钟\n5 分钟\n30 分钟\n1 小时", "Never\n30 seconds\n1 minute\n3 minutes\n5 minutes\n30 minutes\n1 hour" },
     { "轻触屏幕或短按电源键唤醒", "Tap or press Power to wake" },
     { "保存息屏时间失败，请重试", "Could not save the screen timeout. Try again." },
     { "输入温度", "Enter temperature" },

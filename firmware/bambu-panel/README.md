@@ -4,8 +4,12 @@
 
 | 构建方式 | 应用版本 | 分区参考 |
 | --- | --- | --- |
-| 屏上切换应用（AB1） | 0.4.28 | [bootA 和 bootB 各 7 MiB](config/sys_partition_bambu_ab1_nor.fex) |
+| 屏上切换应用（AB1） | 0.4.31 | [bootA 和 bootB 各 7 MiB](config/sys_partition_bambu_ab1_nor.fex) |
 | 普通版 | 0.4.18 | [单应用 NOR](config/sys_partition_bambu_nor.fex) |
+
+## AB1 0.4.31 · 自动息屏与双摄预览
+
+设置里的「自动息屏」新增 30 分钟、1 小时，原有选项编号和默认 3 分钟不变。整合 PR #5，保留 0.4.30 的常规 RTSPS 鸟瞰预览支持。此版本已做离线测试，尚未上板验证。
 
 ## H3C / P3C 中国区账号切镜与预览内存
 
@@ -19,6 +23,7 @@ P3C 支持识别 `P3C`、`N11` 和以 `331` 开头的 15 位或 18 位编号。P
 
 ```sh
 export F101_SDK=/path/to/sdk
+python3 tools/test_bambu_idle.py
 python3 tools/test_bambu_cover.py
 python3 tools/test_bambu_cloud_lens.py
 python3 tools/test_bambu_mqtt.py

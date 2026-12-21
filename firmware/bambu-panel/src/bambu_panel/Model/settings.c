@@ -209,6 +209,8 @@ uint32_t settings_screen_idle_timeout(void)
         [SCREEN_IDLE_1M] = 60000,
         [SCREEN_IDLE_3M] = 180000,
         [SCREEN_IDLE_5M] = 300000,
+        [SCREEN_IDLE_30M] = 30U * 60U * 1000U,
+        [SCREEN_IDLE_1H] = 60U * 60U * 1000U,
     };
     return timeout_ms[s_cfg.screen_idle];
 }

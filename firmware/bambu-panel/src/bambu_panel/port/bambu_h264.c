@@ -30,12 +30,13 @@ struct bb_video {
 
 };
 
-bb_video_t *bb_video_create(bb_publish_fn publish)
+bb_video_t *bb_video_create(bb_publish_fn publish,bool birdseye)
 {
     if (!bb_claim_video()) return NULL;
     bb_video_t *v=calloc(1,sizeof(*v));
     if (!v) {bb_release_video();return NULL;}
     v->publish=publish;
+    v->birdseye=birdseye;
     return v;
 }
 
@@ -303,11 +304,10 @@ static int r8_tx(void *t,const void *p,size_t n)
 bb_video_t *bb_keyframe_open(bb_publish_fn publish, bool birdseye)
 {
     if (!publish) return NULL;
-    bb_video_t *v=bb_video_create(publish);
+    bb_video_t *v=bb_video_create(publish,birdseye);
     if (!v) return NULL;
     v->r8=true;
     v->thumbnail=true;
-    v->birdseye=birdseye;
     bb_error=bb_width=bb_height=bb_refs=0;
     return v;
 }

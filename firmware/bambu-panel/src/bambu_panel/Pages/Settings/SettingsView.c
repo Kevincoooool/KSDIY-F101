@@ -364,7 +364,7 @@ void SettingsView_Create(SettingsView_t *v, lv_obj_t *parent,
     lv_obj_t *idle_title = ui_create_label_bind(idle_row, "自动息屏", NULL, UI_COLOR_TEXT_SEC);
     lv_obj_set_flex_grow(idle_title, 1);
     lv_obj_t *idle = lv_dropdown_create(idle_row);
-    tr_bind_options(idle, "从不\n30 秒\n1 分钟\n3 分钟\n5 分钟");
+    tr_bind_options(idle, "从不\n30 秒\n1 分钟\n3 分钟\n5 分钟\n30 分钟\n1 小时");
     lv_dropdown_set_selected(idle, screen_idle);
     lv_obj_set_width(idle, 186);
     ui_style_dropdown(idle);
