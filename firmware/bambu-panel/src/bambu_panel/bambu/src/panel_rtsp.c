@@ -262,7 +262,9 @@ static int rtp(client *c,uint8_t *p,size_t n)
     uint32_t stamp;
     memcpy(&stamp,p+4,4);
     if(c->stamp!=stamp){
-        if(c->len)c->synced=false;
+        /* An orphan fragment can damage an AU before any bytes are
+         * appended. Without its marker, this is the only discard point. */
+        if(c->len || c->damaged || c->fu)c->synced=false;
         c->stamp=stamp;c->len=c->fu=0;
         c->damaged=c->idr=c->slice=false;
     }
@@ -281,6 +283,7 @@ static int rtp(client *c,uint8_t *p,size_t n)
     if(!(p[1]&128))return 0;
     if(c->damaged || c->fu)c->synced=false;
     else if(c->slice && (c->idr || (c->synced && !c->io->keyframes_only))){
+        c->io->media_stamp=((uint32_t)p[4]<<24)|((uint32_t)p[5]<<16)|((uint32_t)p[6]<<8)|p[7];
         if(!c->io->decode(c->io->decoder,c->au,c->len))return -1;
         c->synced=true;
         c->last_frame=c->io->millis();

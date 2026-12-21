@@ -5,6 +5,7 @@
 #include "bambu_model.h"
 typedef struct {void *dec; unsigned empty; bool r8,thumbnail,birdseye;} bb_video_t;
 typedef struct {int nWidth,nHeight;} VideoStreamInfo;
+unsigned hd_enable,hd_active;
 unsigned bb_width,bb_height,bb_refs,bb_error,closed;
 void *ippp_720;
 void DestroyVideoDecoder(void *d){assert(d && !ippp_720);closed++;}

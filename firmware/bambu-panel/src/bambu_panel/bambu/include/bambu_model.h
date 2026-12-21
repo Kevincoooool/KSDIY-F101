@@ -48,6 +48,11 @@ static inline bool bambu_model_supports_birdseye(bambu_model_t model)
 {
     return model == BAMBU_MODEL_H3C || model == BAMBU_MODEL_P3C;
 }
+/* These decoders need the heap otherwise used by cover HTTPS/FTPS. */
+static inline bool bambu_model_reserves_video_heap(bambu_model_t model)
+{
+    return model == BAMBU_MODEL_X2D || bambu_model_supports_birdseye(model);
+}
 bool bambu_model_camera_tcp_jpeg(bambu_model_t model);
 
 bambu_model_t bambu_model_from_nvs(uint8_t stored);

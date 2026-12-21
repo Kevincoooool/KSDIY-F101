@@ -70,7 +70,6 @@ static char s_msg[96];
 
 
 #include "../../port/bb_rgb_slot.h"
-static uint8_t rgb_tx[BB_RGB_BYTES] __attribute__((aligned(32)));
 static uint8_t *s_jpeg;
 static size_t s_jpeg_capacity;
 static bool s_a1_slot;
@@ -80,8 +79,6 @@ static uint8_t *s_jpeg_pub;
 static size_t s_jpeg_len;
 
 static uint32_t s_frame_seq;
-
-
 
 typedef struct {
 
@@ -103,35 +100,21 @@ static cam_sess_t s_worker_sess;
 
 
 
-static void set_status(bambu_cam_state_t st, const char *msg)
-
+static void status_locked(bambu_cam_state_t st,const char *msg)
 {
-
-    if (s_lock) {
-
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-
-    }
-
-    s_state = st;
-
+    s_state=st;
     if (msg) {
-
-        strncpy(s_msg, msg, sizeof(s_msg) - 1);
-
-        s_msg[sizeof(s_msg) - 1] = 0;
-
+        strncpy(s_msg,msg,sizeof(s_msg)-1);
+        s_msg[sizeof(s_msg)-1]=0;
     }
-
-    if (s_lock) {
-
-        xSemaphoreGive(s_lock);
-
-    }
-
 }
 
-
+static void set_status(bambu_cam_state_t st,const char *msg)
+{
+    if (s_lock) xSemaphoreTake(s_lock,portMAX_DELAY);
+    status_locked(st,msg);
+    if (s_lock) xSemaphoreGive(s_lock);
+}
 
 static void build_auth_packet(uint8_t out[80], const char *access_code)
 
@@ -219,27 +202,36 @@ static bool grow_frame_buffer(uint8_t **frame, size_t *capacity, size_t length)
     return *frame != NULL;
 }
 
-/* Internal RGB565 envelope, distinct from the JPEG SOI. One writer and a
- * synchronous copy under the same lock as the existing snapshot API. */
-uint16_t *bb_begin_video_frame(unsigned w,unsigned h)
+/* RGB5 has its own fixed capacity, independent of the JPEG wire limit.
+ * LVGL is locked from before withdrawal through the publish callback. */
+/* Both the generation change and these checks are under s_lock. An
+ * invalid destination must remain an error even during cancellation. */
+static bool frame_permitted(bool valid,bool *cancelled)
 {
-    /* As with JPEG, wait for the last reader and withdraw the slot. The
-     * worker writes directly into it without holding the LVGL reader lock. */
-    if (!w || !h || w>BB_RGB_W || h>BB_RGB_H) return NULL;
-    size_t len=8+2*w*h;
-    if (len>CONFIG_BAMBU_CAMERA_FRAME_MAX) return NULL;
-    xSemaphoreTake(s_lock,portMAX_DELAY);
-    s_jpeg_pub=NULL;
-    s_jpeg_len=0;
-    bool ok=s_jpeg==rgb_tx && len<=sizeof(rgb_tx);
-    xSemaphoreGive(s_lock);
-    return ok?(uint16_t *)(s_jpeg+8):NULL;
+    *cancelled=valid && s_worker_sess.gen!=s_gen;
+    return valid && !*cancelled;
 }
-static bool publish_video(const uint16_t *pixels,unsigned w,unsigned h)
+uint16_t *bb_begin_video_frame(unsigned w,unsigned h,bool *cancelled)
+{
+    if (!w || !h || w>BB_RGB_W || h>BB_RGB_H) return NULL;
+    xSemaphoreTake(s_lock,portMAX_DELAY);
+    bool ok=frame_permitted(s_jpeg && s_jpeg==bb_rgb_slot &&
+                            8+2*w*h<=s_jpeg_capacity,cancelled);
+    if (ok) {
+        s_jpeg_pub=NULL;
+        s_jpeg_len=0;
+    }
+    xSemaphoreGive(s_lock);
+    if (!ok) return NULL;
+    bb_rgb_prepare(w,h);
+    return (uint16_t *)(bb_rgb_slot+8);
+}
+static bool publish_video(const uint16_t *pixels,unsigned w,unsigned h,bool *cancelled)
 {
     size_t len=8+2*w*h;
     xSemaphoreTake(s_lock,portMAX_DELAY);
-    bool ok=s_worker_sess.gen==s_gen && s_jpeg && pixels==(uint16_t *)(s_jpeg+8) && len<=s_jpeg_capacity;
+    bool ok=frame_permitted(s_jpeg && s_jpeg==bb_rgb_slot && len<=s_jpeg_capacity &&
+            pixels==(uint16_t *)(s_jpeg+8),cancelled);
     if (ok) {
         memcpy(s_jpeg,"RGB5",4);
         s_jpeg[4]=w; s_jpeg[5]=w>>8;
@@ -248,8 +240,8 @@ static bool publish_video(const uint16_t *pixels,unsigned w,unsigned h)
         s_jpeg_len=len;
         ++s_frame_seq;
     }
+    if (ok) status_locked(BAMBU_CAM_STREAMING,"实时画面");
     xSemaphoreGive(s_lock);
-    if (ok) set_status(BAMBU_CAM_STREAMING,"实时画面");
     return ok;
 }
 
@@ -647,10 +639,12 @@ void bambu_camera_init(void)
  * An old worker must give up the receive buffer before another session starts. */
 static bool stop_session_locked(void)
 {
+    xSemaphoreTake(s_lock,portMAX_DELAY);
     taskENTER_CRITICAL();
     ++s_gen;
     if (s_worker) xTaskNotifyGive(s_worker);
     taskEXIT_CRITICAL();
+    xSemaphoreGive(s_lock);
 
     wait_worker_exit();
     if (s_worker) return false;
@@ -668,7 +662,9 @@ static void free_frame_buffer(void)
     if (s_a1_slot) {
         bb_a1_release_rx();
         s_a1_slot = false;
-    } else if (s_jpeg != rgb_tx) {
+    } else if (s_jpeg && s_jpeg==bb_rgb_slot) {
+        bb_rgb_release();
+    } else {
         heap_caps_free(s_jpeg);
     }
     s_jpeg = NULL;
@@ -681,15 +677,19 @@ static esp_err_t start_session_locked(const bambu_lan_config_t *cfg)
     bool a1 = cfg->model == BAMBU_MODEL_A1 || cfg->model == BAMBU_MODEL_A1_MINI;
     bool rtsp = bambu_model_camera_rtsp(cfg->model);
     bool birdseye = bambu_model_supports_birdseye(cfg->model);
-    bool r8 = cfg->model == BAMBU_MODEL_X2D || birdseye;
+    bool r8 = bambu_model_reserves_video_heap(cfg->model);
     if (r8 && !cfg->serial[0]) {
         set_status(BAMBU_CAM_ERROR, "请检查打印机序列号");
         return ESP_ERR_INVALID_ARG;
     }
-    if (s_a1_slot || a1 || rtsp || s_jpeg == rgb_tx) free_frame_buffer();
+    if (s_a1_slot || a1 || rtsp || s_jpeg == bb_rgb_slot) free_frame_buffer();
     if (rtsp) {
-        s_jpeg = rgb_tx;
-        s_jpeg_capacity = sizeof(rgb_tx);
+        if (!bb_rgb_slot) {
+            set_status(BAMBU_CAM_ERROR, "相机内存不足");
+            return ESP_ERR_NO_MEM;
+        }
+        s_jpeg = bb_rgb_slot;
+        s_jpeg_capacity = birdseye ? BB_RGB_BYTES : BB_BASE_BYTES;
     } else if (a1) {
         s_jpeg = bb_a1_claim_rx(bb_a1_frame_limit());
         if (!s_jpeg) {
@@ -814,7 +814,7 @@ bool bambu_camera_read_frame(uint8_t *jpeg,size_t capacity,size_t *len,uint32_t 
     if (s_jpeg_pub && s_jpeg_len && s_frame_seq != *seq) {
         *len = s_jpeg_len;
         if (jpeg && capacity >= s_jpeg_len) {
-            memcpy(jpeg, s_jpeg_pub, s_jpeg_len);
+            if (jpeg != s_jpeg_pub) memcpy(jpeg, s_jpeg_pub, s_jpeg_len);
             *seq = s_frame_seq;
             copied = true;
         }

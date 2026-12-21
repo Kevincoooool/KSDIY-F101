@@ -178,7 +178,7 @@ static uint32_t job_update_preview(void)
             bambu_preview_close(s_job.view.img_cam);
             s_job.opened_at = lv_tick_get();
         }
-        if (visible) interval = bambu_model_camera_rtsp(cfg.model)?25:400;
+        if (visible) interval = bambu_model_camera_rtsp(cfg.model) ? 25 : 400;
         else if (state == BAMBU_CAM_CONNECTING || state == BAMBU_CAM_STREAMING) interval = 120;
     } else {
         bambu_preview_close(s_job.view.img_cam);
@@ -243,9 +243,14 @@ static void job_refresh(void)
     const char *cover_serial = ui_bambu_media_cloud_serial();
     bambu_lan_config_t local = {0};
     bool cloud = cover_serial && *cover_serial;
-    if (!cloud && m.job_active && !m.remote && ui_bambu_copy_media_config(NULL, &local))
-        cover_serial = local.serial;
-    bambu_job_cover_maybe_fetch(s_job.job_cover, m.job_active && !m.remote,
+    /* The initial refresh runs before the preview timer. Don't start a
+     * download that the local video worker must immediately cancel. */
+    bool fetch = m.job_active && !m.remote && !ui_bambu_media_is_resolving();
+    if (fetch && ui_bambu_copy_media_config(cloud ? cover_serial : NULL, &local)) {
+        if (!cloud) cover_serial = local.serial;
+        if (bambu_model_reserves_video_heap(local.model)) fetch = false;
+    }
+    bambu_job_cover_maybe_fetch(s_job.job_cover, fetch,
                                 m.file_name, m.gcode_file, m.plate_idx, cover_serial, cloud);
     memset(&local, 0, sizeof(local));
 }
@@ -405,7 +410,8 @@ static lv_obj_t *job_create(lv_obj_t *parent, void *user_data)
     memset(&s_job, 0, sizeof(s_job));
     JobView_Create(&s_job.view, parent, on_pause, on_cancel, on_light, on_photo,
                    on_fullscreen, on_record, on_connect_camera);
-    s_job.lens_btn=ui_create_btn_bind(lv_obj_get_parent(s_job.view.img_cam),"切换镜头",
+    lv_obj_t *viewport=lv_obj_get_parent(s_job.view.img_cam);
+    s_job.lens_btn=ui_create_btn_bind(viewport,"切换镜头",
                                      LV_SIZE_CONTENT,40,UI_BTN_SUBTLE,on_switch_lens,NULL);
     lv_obj_align(s_job.lens_btn,LV_ALIGN_BOTTOM_RIGHT,-6,-6);
     lv_obj_add_flag(s_job.lens_btn,LV_OBJ_FLAG_HIDDEN);

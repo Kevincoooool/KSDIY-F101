@@ -1,6 +1,7 @@
 /* F101 Cedar JPEG hardware decode -> direct MB32 RGB565 preview sampling.
  * Avoid a full-resolution RGB surface and a large G2D command array on 16MB S3. */
 #include "app_jpeg_dec.h"
+#include "bb_rgb_slot.h"
 #include "PicDecoder.h"
 #include "bambu_jpeg_pixels.h"
 #include "hal_mem.h"
@@ -19,6 +20,9 @@ static bool s_hw_ready,s_video_active;
 static bool s_a1_rx, s_a1_pinned, s_remote_pinned;
 static uint8_t *s_yuv, *s_input;
 static uint8_t *s_camera_workspace;
+uint8_t *bb_rgb_slot;
+static bool native_rgb;
+extern unsigned hd_active;
 
 /* Cedar writes MB32 luma and 64-line-aligned chroma. Keep a 720p DMA
  * surface contiguous across page cache, Wi-Fi, TLS and font allocations. */
@@ -39,7 +43,7 @@ enum {
     /* One 720p Cedar allocation frequently fails after JPEG handoff. */
     EXTRA_OFFSET = VBV_OFFSET + VBV_BYTES,
     EXTRA_BYTES = 49152,
-    VIDEO_RESERVE = EXTRA_OFFSET + EXTRA_BYTES,
+    VIDEO_RESERVE = 2*3084288 + 266240 + 135168 + 28672 + 16384,
 
     /* Alternative layout under the exclusive JPEG lease. The A1 preview
      * may be larger than the two 720p H.264 surfaces combined. Reuse the
@@ -71,7 +75,9 @@ static uint16_t *jpeg_rgb_slot(void)
 void app_jpeg_dec_reserve_camera_workspace(void)
 {
     if (s_camera_workspace) return;
-    s_camera_workspace = hal_malloc_align(VIDEO_RESERVE, 4096);
+    extern uint8_t __hd_assets[];
+    s_camera_workspace=hal_malloc_align(VIDEO_RESERVE,4096);
+    if (s_camera_workspace) bb_rgb_slot=__hd_assets;
     printf("[bambu jpeg] camera DMA reserve=%lu bytes\n",
            s_camera_workspace ? (unsigned long)VIDEO_RESERVE : 0UL);
 }
@@ -245,14 +251,28 @@ enum { R9_MV_RESERVE = 512u * 1024u };
 static struct { void *p; unsigned bytes; } blocks[24];
 volatile unsigned bb_miss,bb_peak;
 static unsigned live_blocks;
-bool bb_snapshot_layout(bool enabled)
+bool bb_snapshot_layout(bool enabled, bool native)
 {
     if(!owns_camera() || surface_mask || aux_mask || mv_mask || live_blocks ||
        !s_camera_workspace || !bb_font_scratch()) return false;
+    if (native && !enabled) return false;
+    /* The previous picture can remain visible across an RTSP reconnect.
+     * Keep the extended RGB range pinned until camera stop withdraws it. */
+    xSemaphoreTake(s_mutex,portMAX_DELAY);
+    native_rgb=native;
+    xSemaphoreGive(s_mutex);
     snapshot_mode=enabled;
     bb_miss=bb_peak=0;
     return true;
 }
+void bb_rgb_release(void)
+{
+    if (!s_mutex) return;
+    xSemaphoreTake(s_mutex,portMAX_DELAY);
+    native_rgb=false;
+    xSemaphoreGive(s_mutex);
+}
+
 int bb_idr_only(void){return snapshot_mode && owns_camera();}
 static void *snapshot_get(unsigned size)
 {
@@ -268,12 +288,25 @@ static void *snapshot_get(unsigned size)
         /* Place ordinary small allocations after the reserved first slot.
          * Try unreserved space first, then fall back to the full bank only
          * if this stream cannot use the fixed layout. */
-        if(i==2) small=true;
+        const bool table=hd_active && need==49152;
+        if (hd_active) {
+            /* Only the two MV slots share the tail of the font bank with the AU. */
+            if (i) break;
+            small=table || need==458752 || need==512000;
+        } else if(i==2) small=true;
         uintptr_t begin=(uintptr_t)(small?bb_font_scratch():s_camera_workspace);
         uintptr_t end=begin+(small?1433600:VIDEO_RESERVE);
         if(!begin) continue;
         uintptr_t pos=(begin+4095)&~(uintptr_t)4095;
-        if (small && i!=2 && need<R9_MV_RESERVE) pos+=R9_MV_RESERVE;
+        /* Dual camera IDRs use two MV buffers. Pack them with the small
+         * blocks in font scratch and keep the first DMA pages for RGB. */
+        if (native_rgb) {
+            /* HD uses at most 746x480 RGB565, even on the main lens.
+             * 360448 + 356352 > 8 + 746*480*2. Keep the spare table
+             * wholly below the motion vectors, outside every active frame. */
+            if (table) {pos+=356352;end=pos+49152;}
+            else if (small) pos+=409600;
+        } else if (small && i!=2 && need<R9_MV_RESERVE) pos+=R9_MV_RESERVE;
         while(pos<=end && end-pos>=need){
             unsigned j;
             for(j=0;j<24;j++){
@@ -297,7 +330,7 @@ static void *snapshot_get(unsigned size)
 unsigned bb_reserved_video_bytes(void)
 {
     if(!owns_camera() || surface_mask || !s_camera_workspace || !bb_font_scratch())return 0;
-    return VIDEO_RESERVE+1433600;
+    return VIDEO_RESERVE+1433600-(native_rgb ? 409600 : 0);
 }
 void *bb_surface_get(unsigned size,int align)
 {
@@ -434,7 +467,7 @@ esp_err_t app_jpeg_dec_process_to(const uint8_t *input,size_t len,uint32_t max_w
     *out=NULL;uint32_t w,h;bool software=false;if(!jpeg_size(input,len,&w,&h,&software))return ESP_ERR_NOT_SUPPORTED;
     if(app_jpeg_dec_init()!=ESP_OK)return ESP_ERR_NO_MEM;
     xSemaphoreTake(s_mutex,portMAX_DELAY);
-    if (s_video_active || (s_a1_rx && len > bb_a1_frame_limit()) ||
+    if (s_video_active || native_rgb || (s_a1_rx && len > bb_a1_frame_limit()) ||
         (s_remote_pinned && input != jpeg_input_slot()) ||
         (s_a1_pinned && (!s_a1_rx || input != jpeg_input_slot()))) {
         xSemaphoreGive(s_mutex);

@@ -1,6 +1,8 @@
-/* X2D camera. The stream worker owns the VE and returns every picture before
- * the next decode. Only packed RGB565 copies cross into the UI. */
+/* One camera task owns Cedar and RGB conversion. Return each picture
+ * before asking the decoder for more work, including skipped pictures. */
 #include "bambu_rtsp.h"
+#include "bambu_camera.h"
+#include "ksdiy_lvgl_port.h"
 #include "../../app/Model/osmo_h264_sps.h"
 #include "vdecoder.h"
 #include "memoryAdapter.h"
@@ -17,6 +19,9 @@ volatile unsigned bb_sessions,bb_decoded,bb_published,bb_width,bb_height,bb_keys
 /* The VE lease is exclusive. Match the actual decoder instance, not
  * normalized, mutable stream metadata inside the Cedar wrapper. */
 static VideoDecoder *ippp_720;
+volatile unsigned hd_scan[5],hd_blit[3];
+volatile unsigned hd_enable=1,hd_period=64000,hd_trace[56];
+unsigned hd_active;
 #include "cedar_r9.inc"
 int bb_native_camera_tiles(void) { return ippp_720!=NULL; }
 int bb_720_sync_decoder(VideoDecoder *dec) { return dec && dec==ippp_720; }
@@ -26,7 +31,7 @@ struct bb_video {
     bb_publish_fn publish;
     int64_t last;
     unsigned decoded,converted,published,empty;
-    bool thumbnail, r8, birdseye;
+    bool thumbnail, r8, birdseye, recovering;
 
 };
 
@@ -44,6 +49,7 @@ static void close_decoder(bb_video_t *v)
     if (ippp_720==v->dec) ippp_720=NULL;
     if (v->dec) DestroyVideoDecoder(v->dec);
     if(v->r8)pool_detach();
+    hd_active=0;
     v->dec=NULL;
     v->empty=0;
 }
@@ -75,9 +81,11 @@ static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
     unsigned refs=0;
     bb_error=1;
     if (!osmo_h264_sps(au,len,&info.nWidth,&info.nHeight,&refs))return false;
+    bool continuous=v->r8 && v->birdseye && ((info.nWidth==1680 && info.nHeight==1080) ||
+        birdseye_geometry(v,info.nWidth,info.nHeight)) && refs==1 && __atomic_load_n(&hd_enable,__ATOMIC_RELAXED);
     /* A lens switch can change SPS in-band. Keep the worker and the first new IDR. */
     if(v->dec){
-        if(bb_width==(unsigned)info.nWidth && bb_height==(unsigned)info.nHeight && bb_refs==refs){
+        if(bb_width==(unsigned)info.nWidth && bb_height==(unsigned)info.nHeight && bb_refs==refs && hd_active==continuous){
             bb_error=0;
             return true;
         }
@@ -93,9 +101,14 @@ static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
     /* Leave room for LVGL, Wi-Fi and TLS on the 16 MiB target. Avoid a
        full resolution multi-reference DPB for large streams. */
     v->thumbnail=v->thumbnail || info.nWidth>1280 || info.nHeight>720 || refs>2;
-    extern bool bb_snapshot_layout(bool);
+    hd_active=continuous;
+    if (continuous) {
+        v->thumbnail=false;
+        hd_trace[0]++;
+        hd_trace[32]=0;
+    }
     bb_error=3;
-    if(!bb_snapshot_layout(v->thumbnail))return false;
+    if(!bb_snapshot_layout(v->thumbnail || continuous,v->birdseye))return false;
     bb_error=4; bb_init_stage=1;
     VConfig cfg={0};
     cfg.memops=MemAdapterGetOpsS();
@@ -112,6 +125,17 @@ static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
     cfg.bScaleDownEn=0;
     cfg.nHorizonScaleDownRatio=cfg.nVerticalScaleDownRatio=cfg.bScaleDownEn;
     cfg.nVbvBufferSize=v->r8 ? 260*1024 : 224*1024;
+    if (continuous) {
+        cfg.bScaleDownEn=0;
+        cfg.nHorizonScaleDownRatio=cfg.nVerticalScaleDownRatio=0;
+        cfg.nLbcLossyComMod=0;
+        cfg.bIsLossy=0;
+        cfg.bRcEn=0;
+        cfg.nFrameBufferNum=2;
+        cfg.nDisplayHoldingFrameBufferNum=0;
+        info.nFrameRate=30;
+        hd_trace[1]=1;
+    }
     bb_sessions++;bb_width=info.nWidth;bb_height=info.nHeight;bb_keys=v->thumbnail;
     bb_init_stage=2;
     v->dec=CreateVideoDecoder();
@@ -120,6 +144,7 @@ static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
     if (!v->dec) {printf("[H3C] E4 create\n");return false;}
     bb_init_stage=3;
     int rc=InitializeVideoDecoder(v->dec,&info,&cfg);
+    if (continuous) hd_trace[1]=rc?90:2;
     if (rc) {
         extern volatile unsigned bb_miss,bb_peak;
         printf("[H3C] E4 init=%d miss=%u peak=%u\n",rc,bb_miss,bb_peak);
@@ -129,7 +154,112 @@ static bool open_decoder(bb_video_t *v,const uint8_t *au,size_t len)
     return true;
 }
 
+volatile unsigned hd_hist[2048];
+#ifndef AR_HOST
+/* Cumulative usec for decoding, data cache, lock wait, conversion, publish.
+ * Read outside the sampling interval, deltas wrap modulo 2^32. */
+/* 5: unique flushed images, 6: pictures returned, 7: return failures.
+ * bb_decoded counts every successful RequestPicture, not just drawn frames. */
+volatile unsigned hd_perf[8];
+#define HD_BEGIN(t) unsigned t=(unsigned)esp_timer_get_time()
+#define HD_MARK(t,i) do { unsigned tick_us=(unsigned)esp_timer_get_time(); hd_perf[i]+=tick_us-t; t=tick_us; } while(0)
+#else
+#define HD_BEGIN(t) ((void)0)
+#define HD_MARK(t,i) ((void)0)
+#endif
+volatile unsigned hd_cancel[2];
+/* Slow conversion progressively before the receive queue fills. A 1 ms
+ * change in measured lag costs at most 250 us of additional spacing.
+ * The single-reference stream still decodes intervening P pictures. */
+static unsigned hd_spacing(unsigned lag)
+{
+    /* Absorb the first 100 ms of burst jitter without reducing the
+     * conversion rate. Then approach the measured 82/126/190 ms tiers. */
+    if (lag<=100) return 64000;
+    if (lag<=200) return 64000+180*(lag-100);
+    if (lag<=450) return 82000+176*(lag-200);
+    if (lag<=706) return 126000+250*(lag-450);
+    return 190000;
+}
+
+#ifndef AR_HOST
+/* One producer (the LVGL flush task). Each entry records a unique new
+ * camera image, even if borders or buttons were drawn several times. */
+void bb_flush_done(unsigned stamp)
+{
+    extern volatile unsigned bb_drawn,bb_stride;
+    static unsigned previous;
+    unsigned drawn=__atomic_load_n(&bb_drawn,__ATOMIC_ACQUIRE);
+    if (previous==drawn) return;
+    previous=drawn;
+    if (!hd_active) return;
+    unsigned n=hd_perf[5];
+    hd_hist[(n&1023)*2]=stamp;
+    hd_hist[(n&1023)*2+1]=bb_stride/2+((hd_trace[29]&65535)<<16);
+    __atomic_store_n(&hd_perf[5],n+1,__ATOMIC_RELEASE);
+}
+#endif
+
 static unsigned clip(int n) {return n<0 ? 0 : n>255 ? 255 : (unsigned)n;}
+
+/* Use the quantized channel itself as the clip-table index. For all 8-bit
+ * YUV, including super-white and super-black, the signed indices lie in
+ * R[-28,60], G[-41,108], B[-35,66]. The bias keeps every index positive. */
+typedef struct { uint16_t yi,ci,dx; } mb_col;
+static struct {
+    uint16_t r[128],g[192];
+    uint8_t b[128];
+    bool ready;
+} pack565;
+static void init565(void)
+{
+    if (pack565.ready) return;
+    for (int i=0;i<128;i++) {
+        pack565.r[i]=(clip((i-32)*8)>>3)<<11;
+        pack565.b[i]=clip((i-40)*8)>>3;
+    }
+    for (int i=0;i<192;i++) pack565.g[i]=(clip((i-48)*4)>>2)<<5;
+    pack565.ready=true;
+}
+
+/* Work in short bands to reuse the same 32-byte tiles in cache. No
+ * intermediate linear YUV image and no extra full-size RGB buffer. */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O3","no-tree-vectorize"),noinline))
+#endif
+static void hd_convert(uint16_t *restrict rgb,const uint8_t *luma,const uint8_t *uv,
+                       const mb_col *col,unsigned dw,unsigned dh,unsigned pitch,
+                       unsigned top,unsigned h,unsigned swap)
+{
+    struct { const uint8_t *y0,*y1,*c; } band[8];
+    init565();
+    for (unsigned y=0;y<dh;y+=8) {
+        unsigned lines=dh-y<8?dh-y:8;
+        for (unsigned j=0;j<lines;j++) {
+            unsigned sy=top+((y+j)*h+(h-dh)/2)/dh;
+            band[j].y0=luma+(sy>>5)*pitch*32+(sy&31)*32;
+            band[j].y1=band[j].y0+((sy&31)==31?pitch*32-31*32:32);
+            band[j].c=uv+(sy>>6)*pitch*32+((sy>>1)&31)*32;
+        }
+        for (unsigned left=0;left<dw;left+=32) {
+            unsigned end=dw-left<32?dw:left+32;
+            for (unsigned j=0;j<lines;j++) {
+                const uint8_t *a=band[j].y0,*b=band[j].y1,*ch=band[j].c;
+                uint16_t *dst=rgb+(y+j)*dw;
+                for (unsigned x=left;x<end;x++) {
+                    unsigned i=col[x].yi,k=i+col[x].dx;
+                    const uint8_t *c=ch+col[x].ci;
+                    int y8=(a[i]+a[k]+b[i]+b[k]+2)>>2;
+                    int Y=298*(y8-16)+128;
+                    int u=c[swap]-128,v=c[1-swap]-128;
+                    dst[x]=pack565.r[32+((Y+409*v)>>11)] |
+                           pack565.g[48+((Y-100*u-208*v)>>10)] |
+                           pack565.b[40+((Y+516*u)>>11)];
+                }
+            }
+        }
+    }
+}
 
 static bool present(bb_video_t *v,VideoPicture *pic)
 {
@@ -146,29 +276,64 @@ static bool present(bb_video_t *v,VideoPicture *pic)
         printf("[X2D] unexpected tiles %ux%d size=%d\n",pitch,rows,pic->nBufSize);
         return false;
     }
+    if (hd_active) {
+        hd_trace[20]=pic->nWidth;hd_trace[21]=rows;hd_trace[22]=pitch;
+        hd_trace[23]=pic->nRightOffset;hd_trace[24]=pic->nBottomOffset;
+        hd_trace[25]=pic->ePixelFormat;hd_trace[26]=tiled;
+        if (!tiled || pitch!=((bb_width+31)&~31u) || rows!=((bb_height+31)&~31u) ||
+            pic->nLbcLossyComMod || pic->nLeftOffset || pic->nTopOffset ||
+            (pic->nRightOffset && (unsigned)pic->nRightOffset!=bb_width && (unsigned)pic->nRightOffset!=pitch) ||
+            (pic->nBottomOffset && (unsigned)pic->nBottomOffset!=bb_height && (unsigned)pic->nBottomOffset>rows)) return false;
+    }
     int l=pic->nLeftOffset,t=pic->nTopOffset;
     int w=pic->nRightOffset-l,h=pic->nBottomOffset-t;
+    if(hd_active){w=bb_width;h=bb_height;}
     if (w<=0) w=pic->nWidth;
     if (h<=0) h=pic->nHeight;
     if (l<0 || t<0 || w<2 || h<2 || pitch>4096 || (pitch&1) || l+w>(int)pitch ||
         t+h>pic->nHeight || rows>max_rows || !pic->pData0 || !pic->pData1 ||
         (pic->ePixelFormat!=PIXEL_FORMAT_NV12 && pic->ePixelFormat!=PIXEL_FORMAT_NV21 &&
          !(tiled && pic->ePixelFormat==PIXEL_FORMAT_YUV_MB32_420))) return false;
-    unsigned dw=BB_RGB_W,dh=BB_RGB_W*h/w;
-    if (dh>BB_RGB_H) {dh=BB_RGB_H;dw=BB_RGB_H*w/h;}
-    if (!dw || !dh) return false;
-    uint16_t *rgb=bb_begin_video_frame(dw,dh);
-    if(!rgb)return false;
+    unsigned dw=v->birdseye ? BB_RGB_W : BB_BASE_W;
+    unsigned max_h=v->birdseye ? BB_RGB_H : BB_BASE_H;
+    unsigned dh=dw*h/w;
+    if (dh>max_h) {dh=max_h;dw=max_h*w/h;}
+    if (!dw || !dh || (hd_active && (dw>746 || dh>480))) return false;
     size_t bytes=(size_t)pitch*pic->nHeight;
+    HD_BEGIN(stage);
     hal_dcache_invalidate((unsigned long)pic->pData0,bytes);
     hal_dcache_invalidate((unsigned long)pic->pData1,tiled?pitch*((rows/2+31)&~31u):bytes/2);
+    /* Keep network, cache maintenance and Cedar work outside the UI lock.
+     * If a busy UI misses a picture, keep its previous frame intact. */
+    HD_MARK(stage,1);
+    if (!ksdiy_lvgl_lock(120)) return true;
+    HD_MARK(stage,2);
+    bool cancelled=false;
+    uint16_t *rgb=bb_begin_video_frame(dw,dh,&cancelled);
+    if (!rgb) {
+        ksdiy_lvgl_unlock();
+        if (cancelled) hd_cancel[0]++;
+        return cancelled;
+    }
     unsigned swap=pic->ePixelFormat==PIXEL_FORMAT_NV21;
-    for (unsigned y=0;y<dh;y++) {
-        unsigned sy=t+y*h/dh;
+    bool filter=(unsigned)w>=2*dw && (unsigned)h>=2*dh;
+    /* The LVGL lock owns the scratch table during conversion. */
+    static mb_col col[BB_RGB_W];
+    if (tiled && filter) {
+        for (unsigned x=0;x<dw;x++) {
+            unsigned sx=l+(x*w+(w-dw)/2)/dw;
+            unsigned offset=(sx>>5)*1024+(sx&31);
+            col[x].yi=offset;col[x].ci=offset&~1u;
+            col[x].dx=(sx&31)==31 ? 993:1;
+        }
+        hd_convert(rgb,(const uint8_t *)pic->pData0,(const uint8_t *)pic->pData1,
+                   col,dw,dh,pitch,t,h,swap);
+    } else for (unsigned y=0;y<dh;y++) {
+        unsigned sy=t+(y*h+(filter ? (h-dh)/2 : 0))/dh;
         const uint8_t *yy=(uint8_t *)pic->pData0+sy*pitch;
         const uint8_t *uv=(uint8_t *)pic->pData1+(sy/2)*pitch;
         for (unsigned x=0;x<dw;x++) {
-            unsigned sx=l+x*w/dw;
+            unsigned sx=l+(x*w+(filter ? (w-dw)/2 : 0))/dw;
             unsigned yi=sx,ci=sx&~1u;
             if(tiled){
                 /* Both planes consist of raster-ordered 32x32 byte tiles. */
@@ -178,13 +343,28 @@ static bool present(bb_video_t *v,VideoPicture *pic)
                 yi=(sy>>5)*pitch*32u+tile+(sy&31)*32+(sx&31);
                 ci=(sy>>6)*pitch*32u+tile+((sy>>1)&31)*32+(sx&30);
             }
-            int Y=298*(yy[yi]-16),U=uv[ci+swap]-128,V=uv[ci+1-swap]-128;
+            int luma=yy[yi];
+            if (filter) {
+                /* Center a 2x2 box on each sample. Adjacent MB32 bytes
+                 * can live in the next tile or the next tile row. */
+                unsigned dx=1;
+                unsigned dy=pitch;
+                luma=(luma+yy[yi+dx]+yy[yi+dy]+yy[yi+dx+dy]+2)/4;
+            }
+            int Y=298*(luma-16),U=uv[ci+swap]-128,V=uv[ci+1-swap]-128;
             unsigned red=clip((Y+409*V+128)>>8),green=clip((Y-100*U-208*V+128)>>8),blue=clip((Y+516*U+128)>>8);
             rgb[y*dw+x]=((red&248)<<8)|((green&252)<<3)|(blue>>3);
         }
     }
+    HD_MARK(stage,3);
     ++v->converted;
-    if (!v->publish(rgb,dw,dh)) return false;
+    bool ok=v->publish(rgb,dw,dh,&cancelled);
+    HD_MARK(stage,4);
+    ksdiy_lvgl_unlock();
+    if (!ok) {
+        if (cancelled) hd_cancel[1]++;
+        return cancelled;
+    }
     ++v->published; ++bb_published;
     return true;
 }
@@ -207,7 +387,15 @@ int bb_video_input(void *ctx,const uint8_t *au,size_t n,bool idr)
     if (SubmitVideoStreamData(v->dec,&in,0)) {bb_error=6;return -1;}
     ++v->empty;
     for (int i=0;i<16;i++) {
+        HD_BEGIN(decode_start);
+        hd_trace[11]=1; /* in Cedar */
         int rc=DecodeVideoStream(v->dec,0,v->thumbnail,0,-1);
+        HD_MARK(decode_start,0);
+        hd_trace[11]=2; /* check guards and drain */
+        if (hd_active) {
+            hd_trace[1]=3;hd_trace[27]=rc;
+            if(!hd_intact()){hd_trace[2]=25;bb_error=7;return -1;}
+        }
         if(v->r8 && !tile_intact()){
             printf("[guard] tile overwrite bytes=%u\n",tile_bytes);
             bb_error=7;
@@ -218,16 +406,52 @@ int bb_video_input(void *ctx,const uint8_t *au,size_t n,bool idr)
         while ((pic=RequestPicture(v->dec,0))) {
             ++v->decoded; ++bb_decoded;
             v->empty=0;drained=true;
+            v->recovering=false;
             int64_t now=esp_timer_get_time();
             bool ok=true;
-            if (!v->published || now-v->last>=26000) {
-                ok=present(v,pic);v->last=now;
+            /* Keep independent lens keyframes. Pace RGB conversion only on
+             * continuous streams, without skipping reference decoding. */
+            unsigned interval=100000;
+            if (hd_active) {
+                unsigned lag=hd_trace[29];
+                /* Never stop all inter-frame updates on transient jitter.
+                 * Pay back accumulated RTP time by spacing conversions,
+                 * keeping the full reference chain in the decoder. */
+                interval=__atomic_load_n(&hd_period,__ATOMIC_RELAXED);
+                unsigned floor_us=hd_spacing(lag);
+                if (interval<floor_us) interval=floor_us;
             }
-            ReturnPicture(v->dec,pic);
+            if (!v->published || v->thumbnail || now-v->last>=interval) {
+                unsigned previous=v->published;
+                hd_trace[11]=3; /* RGB conversion or UI lock */
+                ok=present(v,pic);
+                if (v->published!=previous) v->last=now;
+            }
+            hd_trace[11]=4; /* hand picture back */
+            if (ReturnPicture(v->dec,pic)) {
+                ++hd_perf[7];
+                bb_error=7;
+                return -1;
+            }
+            ++hd_perf[6];
             if (!ok) {bb_error=7;return -1;}
         }
+        hd_trace[11]=0;
         if (rc<0 || rc==VDECODE_RESULT_RESOLUTION_CHANGE) {bb_error=8;return -1;}
         if (rc==VDECODE_RESULT_NO_FRAME_BUFFER && !drained) {
+            /* No outstanding RGB lease, nothing to drain. Cedar checks
+             * empty slots before advancing the engine, so queuing more
+             * AUs (even an IDR) cannot release either of these slots. */
+            if (hd_active && TotalPictureBufferNum(v->dec,0)==2 &&
+                !EmptyPictureBufferNum(v->dec,0) && !ValidPictureNum(v->dec,0)) {
+                printf("[HD] FBM stalled decoded=%u queued=%d decoder=%u render=%u retry=%d\n",
+                       v->decoded,VideoStreamFrameNum(v->dec,0),hd_trace[8],hd_trace[9],v->recovering);
+                if (v->recovering) {bb_error=9;return -1;}
+                v->recovering=true;
+                hd_trace[10]++;
+                close_decoder(v);
+                return 0;
+            }
             if(v->empty==4)printf("[X2D] no FBM output decoded=%u empty=%d total=%d sync=%d\n",
                 v->decoded,EmptyPictureBufferNum(v->dec,0),TotalPictureBufferNum(v->dec,0),bb_720_sync_decoder(v->dec));
             break;
@@ -245,6 +469,8 @@ typedef struct {
     bb_video_t *video;
     uint32_t last_rx;
     panel_io *io;
+    uint32_t stamp, clock;
+    bool timed,skip_gop;
 } r9_stream_t;
 static uint32_t lens_tick;
 void bb_lens_switch_started(void)
@@ -346,9 +572,41 @@ int bb_keyframe_push(bb_video_t *v, const uint8_t *au, size_t n)
     return bb_video_input(v,au,n,true)==0 ? 1 : -1;
 }
 
-static bool r8_idr(void *v,uint8_t *au,size_t n)
+static bool r8_frame(void *ctx,uint8_t *au,size_t n)
 {
-    return bb_keyframe_push(v,au,n)==1;
+    r9_stream_t *stream=ctx;
+    bb_video_t *v=stream->video;
+    if (!n || bb_r8_cancelled()) return false;
+    /* panel_stream submits only complete, synced RTP access units.
+     * Only IDRs have SPS/PPS prefixes in this path. */
+    bool pframe=n>4 && (au[4]&31)==1;
+    uint32_t stamp=stream->io->media_stamp,now=r8_clock();
+    int64_t lag=(int64_t)(uint32_t)(now-stream->clock)-(int32_t)(stamp-stream->stamp)/90;
+    if (!stream->timed || lag<0 || lag>3000 || !hd_active ||
+        (!pframe && (uint32_t)(now-stream->clock)>60000 && lag<60)) {
+        stream->timed=true;stream->stamp=stamp;stream->clock=now;lag=0;
+    }
+    hd_trace[29]=lag;
+    if ((unsigned)lag>hd_trace[30])hd_trace[30]=lag;
+    /* Never skip a required reference to save conversion time. If an
+     * entire GOP is late, resume decoding at the next complete IDR. */
+    if (!pframe) stream->skip_gop=false;
+    if (pframe) {
+        /* A transient IDR burst must not discard the next second of
+         * pictures. */
+        if (lag>1200) stream->skip_gop=true;
+        if (stream->skip_gop) {hd_trace[31]++;return true;}
+        if (!hd_active || !v->dec || v->thumbnail) return false;
+        hd_trace[28]++;
+        if (bb_video_input(v,au,n,false)) return false;
+        /* A stalled decoder was closed. Keep RTSP alive and only let a
+         * complete SPS/PPS + IDR reopen the stream, as at startup. */
+        stream->io->keyframes_only=!hd_active;
+        return true;
+    }
+    if (bb_keyframe_push(v,au,n)!=1) return false;
+    stream->io->keyframes_only=!hd_active;
+    return true;
 }
 
 const char *bb_r8_run(esp_tls_t *tls,const char *ip,const char *code,bb_publish_fn publish,bool birdseye)
@@ -358,10 +616,10 @@ const char *bb_r8_run(esp_tls_t *tls,const char *ip,const char *code,bb_publish_
     extern void *bb_font_scratch(void);
     uint8_t *bank=bb_font_scratch();
     _Static_assert(AU_MAX<=284084, "RTSP staging overflow");
-    r9_stream_t stream={tls,v,r8_clock(),NULL};
+    r9_stream_t stream={.tls=tls,.video=v,.last_rx=r8_clock()};
     panel_io io={
         .conn=&stream, .read=r8_rx, .write=r8_tx, .millis=r8_clock,
-        .decoder=v, .decode=r8_idr, .keyframes_only=true,
+        .decoder=&stream, .decode=r8_frame, .keyframes_only=true,
         .staging=bank?bank+1433600:NULL
     };
     stream.io=&io;

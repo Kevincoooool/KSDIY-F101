@@ -149,6 +149,7 @@ extern ssize_t blkpart_read(struct part *,uint32_t,uint32_t,void *);
 extern const uint8_t __text_start__[];
 extern const uint8_t ksdiy_ui_ttf_reserve_end[];
 #include "ksdiy_ui_font.h"
+extern uint8_t __hd_assets[];
 static struct part *font_slot;
 static uint32_t font_offset;
 #define BB_FONT_FILE "T:/bambu.ttf"
@@ -186,6 +187,14 @@ static lv_fs_res_t bb_tell(lv_fs_drv_t *drv,void *f,uint32_t *pos)
 {
     (void)drv;*pos=*(uint32_t*)f;return LV_FS_RES_OK;
 }
+bool hd_photo_read(const uint8_t *photo, size_t n, uint8_t *dst)
+{
+    uintptr_t a=(uintptr_t)photo,lo=(uintptr_t)__hd_assets,hi=(uintptr_t)ksdiy_ui_ttf_start;
+    if (!n || a<lo || a>=hi || n>hi-a) return false;
+    if (!font_slot) {memcpy(dst,photo,n);return true;}
+    uint32_t delta=hi-a;
+    return delta<=font_offset && blkpart_read(font_slot,font_offset-delta,n,dst)==(ssize_t)n;
+}
 static bool bb_nor_font(uint32_t bytes)
 {
     const uint32_t reserve=(uint32_t)(ksdiy_ui_ttf_reserve_end-ksdiy_ui_ttf_start);
@@ -202,13 +211,16 @@ static bool bb_nor_font(uint32_t bytes)
     if(!part || blkpart_read(part,432,sizeof(item),item)!=sizeof(item) || memcmp(item,"rtos",5))return false;
     uint32_t rel=(uintptr_t)ksdiy_ui_ttf_start-(uintptr_t)__text_start__;
     if(item[16]>part->bytes || item[17]>part->bytes-item[16] || rel>item[17] || bytes>item[17]-rel)return false;
+    uint32_t prefix=(uintptr_t)ksdiy_ui_ttf_start-(uintptr_t)__hd_assets;
+    if (prefix<360448 || prefix>rel) return false;
     uint32_t offset=item[16]+rel;
+    bytes+=prefix;
     uint8_t *check=lv_malloc(8192);
     if(!check)return false;
     bool valid=true;
     for(uint32_t i=0;i<bytes;i+=8192){
         uint32_t n=bytes-i<8192?bytes-i:8192;
-        if(blkpart_read(part,offset+i,n,check)!=(ssize_t)n || memcmp(check,ksdiy_ui_ttf_start+i,n)){valid=false;break;}
+        if(blkpart_read(part,offset-prefix+i,n,check)!=(ssize_t)n || memcmp(check,__hd_assets+i,n)){valid=false;break;}
     }
     lv_free(check);
     if(!valid)return false;
@@ -217,7 +229,7 @@ static bool bb_nor_font(uint32_t bytes)
     driver.open_cb=bb_open;driver.close_cb=bb_close;driver.read_cb=bb_read;
     driver.seek_cb=bb_seek;driver.tell_cb=bb_tell;
     lv_fs_drv_register(&driver);
-    hal_dcache_clean_invalidate((unsigned long)ksdiy_ui_ttf_start,reserve);
+    hal_dcache_clean_invalidate((unsigned long)__hd_assets,reserve+prefix);
     font_offset=offset; font_slot=part;
     printf("[X2D] verified NOR font %u bytes\n",bytes);
     return true;
@@ -327,36 +339,37 @@ const lv_font_t *ui_theme_acquire_font_px(int px) { (void)px; return NULL; }
 #endif
 
 /* FreeType 不可用时回退到 BSP 的 24 和 20px 点阵中文。 */
+LV_FONT_DECLARE(bambu_settings_font_20);
 static void theme_init_fallback(void)
 {
     ui_font_num = lv_font_montserrat_48;
     ui_font_num_sm = lv_font_montserrat_28;
 
-    ui_font_display = myFont_24;
+    ui_font_display = bambu_settings_font_20;
     ui_font_display.fallback = ui_symbol_font(48);
 
 
-    ui_font_title = myFont_24;
+    ui_font_title = bambu_settings_font_20;
     ui_font_title.fallback = ui_symbol_font(26);
 
 
-    ui_font_list = myFont_24;
+    ui_font_list = bambu_settings_font_20;
     ui_font_list.fallback = ui_symbol_font(22);
 
 
-    ui_font_body = myFont_20;
+    ui_font_body = bambu_settings_font_20;
     ui_font_body.fallback = ui_symbol_font(20);
 
 
-    ui_font_sub = myFont_20;
+    ui_font_sub = bambu_settings_font_20;
     ui_font_sub.fallback = ui_symbol_font(18);
 
 
-    ui_font_caption = myFont_20;   /* 原用 myFont_14，为省 flash 合并到 20px */
+    ui_font_caption = bambu_settings_font_20;   /* 原用 myFont_14，为省 flash 合并到 20px */
     ui_font_caption.fallback = ui_symbol_font(16);
 
 
-    ESP_LOGI(TAG, "theme fallback ready (myFont_24/20/14 + montserrat fallback)");
+    ESP_LOGI(TAG, "theme fallback ready (settings bitmap + montserrat fallback)");
 }
 
 static void fonts_init_native(void)

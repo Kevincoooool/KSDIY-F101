@@ -1,0 +1,263 @@
+--- a/lichee/rtos/projects/f101s3/ksdiy_f101s3/freertos.lds.S
++++ b/lichee/rtos/projects/f101s3/ksdiy_f101s3/freertos.lds.S
+@@ -90,5 +90,6 @@
+         *(.dtors)
+
+-        *(.rodata*)
++        *bambu_photo.o(.rodata.bambu_photo_for_model)
++        *(EXCLUDE_FILE(*bambu_photo.o *ksdiy_boot_animation_data.o) .rodata*)
+         *(.srodata*)
+         *(.nonxip_rodata*)
+@@ -114,4 +115,10 @@
+         _sdata = .;
+
++        . = ALIGN(4096);
++        __hd_assets = .;
++        *ksdiy_boot_animation_data.o(.rodata.ksdiy_boot_animation)
++        *bambu_photo.o(.rodata.bambu_photo_*)
++        . = ALIGN(4096);
++        *ksdiy_font_data.o(.data.ksdiy_ui_ttf)
+         *(vtable)
+         *(.data*)
+@@ -198,5 +205,5 @@
+    .FSymTab : {
+         _syscall_table_begin = .;
+-	KEEP(*(FSymTab))
++	KEEP(*(EXCLUDE_FILE(*sample_avplayer.o *sample_demux2vdec2vo.o *raw_stream_demo.o *test_g2d*.o *disp_layer*test.o *disp_lbc_test.o *g2d_mixer_perf.o *memtester.o *rwcheck.o *rwspeed.o) FSymTab))
+-	_syscall_table_end = .;
++	_syscall_table_end = .;
+    } > RAM
+--- a/lichee/rtos-components/aw/multimedia/libcedarc/vdecoder/fbm.c
++++ b/lichee/rtos-components/aw/multimedia/libcedarc/vdecoder/fbm.c
+@@ -510,5 +510,16 @@
+
+     if (panel_tile_capacity(pFbmCreateInfo->memops)) {
+-        if (!pFbmCreateInfo->bThumbnailMode || nWidth<=0 || nWidth>1920 ||
++        if (!pFbmCreateInfo->bThumbnailMode) {
++            extern volatile unsigned hd_trace[];
++            hd_trace[4]=pFbmCreateInfo->nBufferType;
++            hd_trace[5]=nWidth;hd_trace[6]=nHeight;
++            hd_trace[7]=pFbmCreateInfo->nFrameNum;
++            if(!((nWidth==1680 && nHeight==1088) || (nWidth==1632 && (nHeight==1224 || nHeight==1232 || nHeight==1248))) || pFbmCreateInfo->nFrameNum!=2 ||
++                pFbmCreateInfo->nBufferType!=BUF_TYPE_REFERENCE_DISP ||
++                pFbmInfo->pFbmBufInfo.nLbcLossyComMod || pFbmInfo->pFbmBufInfo.bAfbcModeFlag){
++                free(p);hd_trace[2]=21;return NULL;
++            }
++        }
++        if (nWidth<=0 || nWidth>1920 ||
+             nHeight<=0 || (nHeight>1088 && !(nWidth==1632 && nHeight<=1248)) || pFbmCreateInfo->bGpuBufValid ||
+             pFbmCreateInfo->b10BitStreamFlag || pFbmCreateInfo->nFrameNum<=0) {
+@@ -2134,4 +2145,4 @@
+
+-			pMem = panel_tile_capacity(pFbm->memops) ?
++			pMem = panel_tile_capacity(pFbm->memops) && pFbm->bThumbnailMode ?
+                 panel_tile_buffer(pFbm->memops, nMemSizeY+2*nMemSizeC) :
+                 (char *)CdcMemPalloc(pFbm->memops, nMemSizeY+2*nMemSizeC,
+--- a/lichee/rtos-components/aw/multimedia/libcedarc/vdecoder/sbm/sbmStream.c
++++ b/lichee/rtos-components/aw/multimedia/libcedarc/vdecoder/sbm/sbmStream.c
+@@ -106,5 +106,16 @@
+     }
+
+-    pSbm->frameFifo.pFrames = (VideoStreamDataInfo *)malloc(SBM_FRAME_FIFO_SIZE
++    /* H3C submits one complete AU then synchronously drains the decoder.
++     * Bound descriptor storage, without reducing the bitstream payload. */
++    extern unsigned panel_tile_capacity(const void *);
++    extern unsigned hd_active;
++    extern volatile unsigned hd_trace[];
++    int slots=SBM_FRAME_FIFO_SIZE;
++    if (hd_active && panel_tile_capacity(pSbmConfig->memops)) {
++        slots=64;
++        hd_trace[16]=sizeof(VideoStreamDataInfo);
++        hd_trace[17]=slots;
++    }
++    pSbm->frameFifo.pFrames = (VideoStreamDataInfo *)malloc(slots
+                                                  * sizeof(VideoStreamDataInfo));
+     if(pSbm->frameFifo.pFrames == NULL)
+@@ -124,6 +135,6 @@
+         return -1;
+     }
+-    memset(pSbm->frameFifo.pFrames, 0,  SBM_FRAME_FIFO_SIZE * sizeof(VideoStreamDataInfo));
+-    for(i = 0; i < SBM_FRAME_FIFO_SIZE; i++)
++    memset(pSbm->frameFifo.pFrames, 0,  slots * sizeof(VideoStreamDataInfo));
++    for(i = 0; i < slots; i++)
+     {
+         pSbm->frameFifo.pFrames[i].nID = i;
+@@ -154,5 +165,5 @@
+     pSbm->nValidDataSize     = 0;
+
+-    pSbm->frameFifo.nMaxFrameNum     = SBM_FRAME_FIFO_SIZE;
++    pSbm->frameFifo.nMaxFrameNum     = slots;
+     pSbm->frameFifo.nValidFrameNum   = 0;
+     pSbm->frameFifo.nUnReadFrameNum  = 0;
+--- a/lichee/rtos-components/aw/multimedia/libcedarc/vdecoder/vdecoder.c
++++ b/lichee/rtos-components/aw/multimedia/libcedarc/vdecoder/vdecoder.c
+@@ -55,4 +55,5 @@
+
+ #include "cedarc_osal.h"
++extern volatile unsigned hd_trace[];
+ extern unsigned panel_tile_capacity(const void *ops);
+
+@@ -453,5 +454,5 @@
+     if(pVconfig->bSecureosEn == 1)
+         pVconfig->memops = SecureMemAdapterGetOpsS();
+-    else if (pVconfig->bThumbnailMode &&
++    else if (
+              pVideoInfo->eCodecFormat == VIDEO_CODEC_FORMAT_H264 &&
+              panel_tile_capacity(pVconfig->memops)) {
+@@ -544,6 +545,13 @@
+     nStreamBufferSize = DecideStreamBufferSize(p);
+     u32 minfreesize = cedarc_osal_get_total_mem_size();
++    hd_trace[12]=1;
+     const unsigned tile = panel_tile_capacity(p->vconfig.memops);
+-    if (tile) {
++    if (tile && !p->vconfig.bThumbnailMode) {
++        if(!((pVideoInfo->nWidth==1680 && pVideoInfo->nHeight==1080) || (pVideoInfo->nWidth==1632 && pVideoInfo->nHeight==1224)) ||
++           p->vconfig.nLbcLossyComMod || p->vconfig.bScaleDownEn ||
++           p->vconfig.nVbvBufferSize!=260*1024) return -1;
++        nStreamBufferSize=p->vconfig.nVbvBufferSize;
++        minfreesize=2u*tile;
++    } else if (tile) {
+         if (!p->vconfig.bThumbnailMode || p->vconfig.bScaleDownEn ||
+             p->videoStreamInfo.eCodecFormat != VIDEO_CODEC_FORMAT_H264 ||
+@@ -569,4 +577,5 @@
+
+     //* create video engine.
++    hd_trace[12]=2;
+     p->pVideoEngine = VideoEngineCreate(&p->vconfig, &p->videoStreamInfo);
+     if(p->pVideoEngine == NULL)
+@@ -618,5 +627,6 @@
+
+     logd("sbmtype:%d", nSbmType);
+-	p->pSbm[0] = GetSbmInterface(nSbmType);
++	    hd_trace[12]=3;
++p->pSbm[0] = GetSbmInterface(nSbmType);
+
+     if(p->pSbm[0] == NULL)
+@@ -626,4 +636,5 @@
+     }
+
++    hd_trace[12]=4;
+     if(SbmInit(p->pSbm[0], &mSbmConfig) != 0)
+     {
+@@ -633,4 +644,5 @@
+         return -1;
+     }
++    hd_trace[12]=5;
+     VideoEngineSetSbm(p->pVideoEngine, p->pSbm[0], 0);
+     p->nSbmNum++;
+@@ -1092,4 +1104,10 @@
+             nEmptyNum = FbmEmptyBufferNum(pFbm);
+             if (nEmptyNum < (panel_tile_capacity(p->vconfig.memops) ? 1 : 2)) {
++                if (nEmptyNum == 0 && panel_tile_capacity(p->vconfig.memops)) {
++                    extern int FbmGetDecoderHoldingBufferNum(Fbm *);
++                    extern int FbmGetRenderHoldingBufferNum(Fbm *);
++                    hd_trace[8] = FbmGetDecoderHoldingBufferNum(pFbm);
++                    hd_trace[9] = FbmGetRenderHoldingBufferNum(pFbm);
++                }
+                 // usleep(100);
+                 // loge("nEmptyNum: %d", nEmptyNum);
+--- a/lichee/rtos-components/thirdparty/littlevgl-9/platform/disp/sunxifb_port_free_rtos_disp2.c
++++ b/lichee/rtos-components/thirdparty/littlevgl-9/platform/disp/sunxifb_port_free_rtos_disp2.c
+@@ -72,5 +72,5 @@
+  *   合计约 4.7MB，16MB 下余量充足。
+  */
+-static int fb_num = 2;
++static int fb_num = 1;
+ #else
+ static int fb_num = 1;
+--- a/lichee/rtos-components/thirdparty/littlevgl-9/platform/draw/lv_draw_g2d_img.c
++++ b/lichee/rtos-components/thirdparty/littlevgl-9/platform/draw/lv_draw_g2d_img.c
+@@ -7,4 +7,5 @@
+ #if USE_SUNXI_G2D_DRAW
+ #include <stdio.h>
++#include <string.h>
+ #include <stdlib.h>
+ #include <math.h>
+--- a/lichee/rtos-components/thirdparty/littlevgl-9/platform/lv_sunxi_port_disp.c
++++ b/lichee/rtos-components/thirdparty/littlevgl-9/platform/lv_sunxi_port_disp.c
+@@ -156,5 +156,10 @@
+     uint32_t buf_size = screen_width * (screen_height / 4) * bytes_per_pixel;
+ #endif
+-#if defined(CONFIG_APP_ACTION6_MONITOR) && defined(CONFIG_DRIVERS_AIC8800) && USE_SUNXIFB_G2D && defined(USE_SUNXIFB_G2D_ROTATE)
++#if defined(CONFIG_APP_BAMBU_PANEL)
++    buf_size=800*32*2;
++    void *draw=sunxifb_alloc(buf_size,"draw_buffer");
++    if(!draw){printf("[screen] allocation failed\n");return;}
++    lv_display_set_buffers(disp,draw,NULL,buf_size,LV_DISPLAY_RENDER_MODE_PARTIAL);
++#elif defined(CONFIG_APP_ACTION6_MONITOR) && defined(CONFIG_DRIVERS_AIC8800) && USE_SUNXIFB_G2D && defined(USE_SUNXIFB_G2D_ROTATE)
+     /* Two partial draw surfaces, plus the existing physical scanout pair.
+      * Quarter-screen slices leave room for the UI-held decoder surface;
+--- a/lichee/rtos-components/thirdparty/littlevgl-9/platform/sunxifb.c
++++ b/lichee/rtos-components/thirdparty/littlevgl-9/platform/sunxifb.c
+@@ -363,4 +363,5 @@
+     sinfo.dbuf_en = true;
+     sinfo.fbnum = fbnum;
++    if (fbnum==1) {sinfo.dbuf_en=false;sunxifb_g2d_init(vinfo.bits_per_pixel);}
+     if (sinfo.fbnum > SUNXIFB_NUM_MAX)
+         sinfo.fbnum = SUNXIFB_NUM_MAX;
+@@ -778,4 +779,65 @@
+         uint8_t *pixel_map) {
+     rotation_change_adapt(disp);
++    if (sinfo.fbnum==1) {
++        if (vinfo.bits_per_pixel!=16 || area->x1<0 || area->y1<0 ||
++            area->x2>=(int)fbp_w || area->y2>=(int)fbp_h) return;
++        int width=area->x2-area->x1+1, height=area->y2-area->y1+1;
++        if(width<=0 || height<=0) return;
++        int stride=lv_draw_buf_width_to_stride(width, LV_COLOR_FORMAT_RGB565)/2;
++        uint16_t *src=(uint16_t*)pixel_map, *dst=(uint16_t*)fbp;
++        int row=vinfo.xres;
++        lv_area_t out=map_rotation(area,fbp_w,fbp_h,sinfo.rotated);
++        if(!rotation_rect_fits(&out,vinfo.xres,vinfo.yres))return;
++        extern volatile unsigned hd_blit[];
++        /* Large camera stripes have a dedicated DMA source. Small and odd
++         * UI rectangles still use the original cache-cleaned CPU transpose. */
++        int video=(width>=600 && height>=8 && !(width&1) && !(out.x1&1) &&
++                   !(height&1) && (sinfo.rotated==G2D_ROT_270 || sinfo.rotated==G2D_ROT_90));
++        if (video) {
++            sunxifb_mem_flush_cache(src,(size_t)stride*height*2);
++            int rc=sunxifb_g2d_blit_to_fb((uintptr_t)sunxifb_mem_get_phyaddr(src),
++                stride,height,0,0,width,height,(uintptr_t)finfo.smem_start,
++                vinfo.xres,vinfo.yres,out.x1,out.y1,lv_area_get_width(&out),
++                lv_area_get_height(&out),sinfo.rotated);
++            if (rc<0) {hd_blit[1]++;return;}
++            hd_blit[0]++;
++        } else {
++            hd_blit[2]++;
++            /* Flush a partial LVGL stripe straight to scanout. Keep both
++             * sides of the transpose local to the CPU data cache. */
++            for(int y=0;y<height;y+=16){
++                int lines=height-y<16?height-y:16;
++                for(int x=0;x<width;x++){
++                    const uint16_t *s=src+stride*y+x;
++                    int xx=area->x1+x, yy=area->y1+y;
++                    int offset,step;
++                    switch (sinfo.rotated){
++                    case G2D_ROT_90: offset=xx*row+row-1-yy;step=-1;break;
++                    case G2D_ROT_270: offset=(fbp_w-1-xx)*row+yy;step=1;break;
++                    case G2D_ROT_180: offset=(fbp_h-1-yy)*row+row-1-xx;step=-row;break;
++                    default: offset=yy*row+xx;step=row;break;
++                    }
++                    for(int k=0;k<lines;k++) dst[offset+k*step]=s[k*stride];
++                }
++            }
++            /* Clean only the stripe, including non-video UI changes. */
++            for(int y=out.y1;y<=out.y2;y++){
++                uintptr_t start=(uintptr_t)(dst+y*row+out.x1)&~(uintptr_t)31;
++                uintptr_t end=((uintptr_t)(dst+y*row+out.x2+1)+31)&~(uintptr_t)31;
++                sunxifb_flush_cache((void*)start,end-start);
++            }
++        }
++        if (lv_display_flush_is_last(disp)) {
++            extern volatile unsigned hd_scan[];
++            extern void bb_flush_done(unsigned);
++            bb_flush_done(lv_tick_get());
++            hd_scan[0]++;
++            hd_scan[1]=(unsigned)(uintptr_t)fbp;
++            hd_scan[2]=lv_display_get_rotation(disp);
++            hd_scan[3]=vinfo.xres;hd_scan[4]=vinfo.yres;
++        }
++        return;
++    }
++
+     if (fbp == NULL || area->x2 < 0 || area->y2 < 0
+             || area->x1 > (int32_t) fbp_w - 1

@@ -14,6 +14,7 @@ typedef struct {
     void *decoder;
     bool (*decode)(void *,uint8_t *,size_t);
     bool keyframes_only;
+    uint32_t media_stamp;
     uint8_t *staging; /* optional caller-owned AU_MAX bytes */
     bool allow_probe, probe_ok;
     uint32_t probe_ack;

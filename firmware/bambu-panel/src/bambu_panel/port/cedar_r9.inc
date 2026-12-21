@@ -16,9 +16,40 @@ static bool tile_intact(void)
     for(unsigned i=0;i<TILE_GUARD;i++)if(end[i]!=0xa5)return false;
     return true;
 }
+static struct { uint8_t *end; void *p; } hd_guard[4];
+static bool hd_intact(void)
+{
+    for(unsigned i=0;i<4;i++) if(hd_guard[i].p) {
+        uint8_t *g=hd_guard[i].end;
+        hal_dcache_invalidate((unsigned long)g,64);
+        for(unsigned k=0;k<64;k++) if(g[k]!=0xa5) return false;
+    }
+    return true;
+}
 static void *pool_alloc(int bytes,void *ve,void *self)
 {
     if(bytes<=0)return NULL;
+    if (hd_active) {
+        if (bytes>3081216) {hd_trace[2]=23;hd_trace[3]=bytes;return NULL;}
+        unsigned n=((unsigned)bytes+31)&~31u;
+        unsigned i=0;
+        if (n>=600000) {
+            while (i<4 && hd_guard[i].p) i++;
+            if(i>=2 || (bytes!=2767872 && bytes!=3081216))return NULL;
+        }
+        unsigned j=hd_trace[32]++;
+        if (j<21) hd_trace[33+j]=bytes;
+        void *p=bb_surface_get(n+(n>=600000?64:0),4096);
+        if (!p) {hd_trace[2]=24;hd_trace[3]=bytes;return NULL;}
+        if (n>=600000) {
+            uint8_t *g=(uint8_t*)p+n;
+            memset(g,0xa5,64);
+            hal_dcache_clean_invalidate((unsigned long)g,64);
+            hd_guard[i].end=g;
+            hd_guard[i].p=p;
+        }
+        return p;
+    }
     void *p=bb_surface_get(bytes,4096);
     if(!p){
         p=system_ops->palloc(bytes,ve,self);
@@ -28,6 +59,8 @@ static void *pool_alloc(int bytes,void *ve,void *self)
 }
 static void pool_free(void *p,void *ve,void *self)
 {
+    if (hd_active && p) for(unsigned i=0;i<4;i++)
+        if(hd_guard[i].p==p)hd_guard[i].p=NULL;
     if(p && !bb_surface_put(p))system_ops->pfree(p,ve,self);
 }
 #define POOL_ADDR(fn) static void *pool_##fn(void *p) { return bb_pool_contains(p)?p:system_ops->fn(p); }

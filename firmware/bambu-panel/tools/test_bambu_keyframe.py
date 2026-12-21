@@ -10,7 +10,7 @@ first=sample[:nals[pframe].start()]
 delta=sample[len(first):nals[pframe+1].start()]
 app=Path(__file__).resolve().parents[1]/"src/bambu_panel"
 source=(app/"port/bambu_h264.c").read_text()
-boundary=source[source.index("static int classify_annexb("):source.index("static bool r8_idr(")]
+boundary=source[source.index("static int classify_annexb("):source.index("static bool r8_frame(")]
 with tempfile.TemporaryDirectory() as tmp:
     t=Path(tmp)
     (t/"key").write_bytes(first)

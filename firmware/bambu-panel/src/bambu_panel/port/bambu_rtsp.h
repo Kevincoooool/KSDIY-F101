@@ -3,9 +3,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
-typedef bool (*bb_publish_fn)(const uint16_t *,unsigned,unsigned);
+typedef bool (*bb_publish_fn)(const uint16_t *,unsigned,unsigned,bool *cancelled);
 /* Single stream worker only. Slot stays unpublished until the callback. */
-uint16_t *bb_begin_video_frame(unsigned w,unsigned h);
+uint16_t *bb_begin_video_frame(unsigned w,unsigned h,bool *cancelled);
 typedef struct bb_video bb_video_t;
 bb_video_t *bb_video_create(bb_publish_fn publish);
 void bb_video_destroy(bb_video_t *);
