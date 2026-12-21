@@ -27,7 +27,9 @@ static struct {bool connected;bambu_status_t printer;char serial[32];} s_snap={.
 #define job_command_allowed(c) (true)
 static char last[200];
 static int esp_mqtt_client_publish(int client,const char *topic,const char *json,int length,int qos,int retain){
-    assert(!strcmp(topic,"device/22E000000000001/request"));
+    const char *expected=s_cfg.model==BAMBU_MODEL_P3C ?
+        "device/331000000000000001/request" : "device/22E000000000001/request";
+    assert(!strcmp(topic,expected));
     snprintf(last,sizeof(last),"%s",json);
     return ++sent;
 }
@@ -93,6 +95,21 @@ int main(void) {
  }
  puts("PASS 1000 camera command cycles: LAN serial, order, readiness, generation and control policy");
  printf("PASS 1000 cycles, 1000 reads + 1000 confirmed P2S + 1000 A1, total=%u\n",sent);
+ unsigned prior=sent;
+ s_cfg.model=BAMBU_MODEL_P3C;
+ strcpy(s_cfg.serial,"331000000000000001");
+ strcpy(s_snap.serial,s_cfg.serial);
+ new_control_session();
+ bb_liveview_t *cam=&s_snap.printer.camera;
+ *cam=(bb_liveview_t){.count=1,.ids={4},.have_current=true,.current=4};
+ assert(bambu_service_switch_view(s_cfg.serial,5)!=ESP_OK && sent==prior);
+ cam->count=2;cam->ids[1]=5;
+ assert(bambu_service_switch_view(s_cfg.serial,5)==ESP_OK && sent==prior+1);
+ assert(strstr(last,"\"camera_id\":5,"));
+ cam->current=5;
+ assert(bambu_service_switch_view(s_cfg.serial,4)==ESP_OK && sent==prior+2);
+ assert(strstr(last,"\"camera_id\":4,"));
+ puts("PASS P3C LAN single-camera rejection and dual-camera commands");
 }
 '''
 with tempfile.TemporaryDirectory(prefix='f101-p2s-') as d:

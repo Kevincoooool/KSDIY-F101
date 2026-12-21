@@ -37,7 +37,8 @@ typedef struct {
     uint32_t opened_at;
     lv_obj_t *lens_btn;
     char lens_serial[32];
-    bool switching;
+    bool switching, cloud_lens;
+    int displayed_target;
     int requested_lens;
     uint32_t switch_tick,lens_poll;
 
@@ -64,27 +65,29 @@ static void set_enabled(lv_obj_t *button, bool enabled)
 static void on_switch_lens(lv_event_t *event)
 {
     (void)event;
-    if(s_job.switching || !s_job.lens_serial[0])return;
-    bambu_lan_config_t cfg={0};
+    int target=s_job.displayed_target;
+    if(s_job.switching || !s_job.lens_serial[0] || target<0)return;
     const char *serial=ui_bambu_media_cloud_serial();
-    bool matched=ui_bambu_copy_media_config(serial,&cfg) && !strcmp(cfg.serial,s_job.lens_serial);
-    bool h3c=matched && cfg.model==BAMBU_MODEL_H3C;
-    memset(&cfg,0,sizeof(cfg));
-    bb_liveview_t cam={0};
-    if(!matched || !bambu_service_liveview(s_job.lens_serial,&cam)){
-        ui_toast(tr("请先连接当前打印机"),UI_TOAST_INFO);
-        return;
+    bool birdseye=s_job.cloud_lens;
+    esp_err_t rc=ESP_ERR_INVALID_STATE;
+    if(birdseye){
+        if(serial && !strcmp(serial,s_job.lens_serial))
+            rc=bambu_cloud_switch_lens(serial,target);
+    }else{
+        bambu_lan_config_t cfg={0};
+        if(ui_bambu_copy_media_config(serial,&cfg) && !strcmp(cfg.serial,s_job.lens_serial)){
+            birdseye=bambu_model_supports_birdseye(cfg.model);
+            rc=bambu_service_switch_view(s_job.lens_serial,target);
+        }
+        memset(&cfg,0,sizeof(cfg));
     }
-    int target=bb_next_camera(&cam);
-    if(target<0)return;
-    esp_err_t rc=bambu_service_switch_view(s_job.lens_serial,target);
     if(rc!=ESP_OK){
         ui_bambu_command_result(rc,"切换镜头");
         return;
     }
-    if(h3c){
-        extern void bb_h3c_switch_started(void) __attribute__((weak));
-        if(bb_h3c_switch_started)bb_h3c_switch_started();
+    if(birdseye){
+        extern void bb_lens_switch_started(void) __attribute__((weak));
+        if(bb_lens_switch_started)bb_lens_switch_started();
     }
     s_job.switching=true;
     s_job.requested_lens=target;
@@ -92,31 +95,35 @@ static void on_switch_lens(lv_event_t *event)
     set_enabled(s_job.lens_btn,false);
 }
 
-static void job_lens(const char *serial)
+static void job_lens(const char *cloud_serial, const char *lan_serial)
 {
+    bool cloud=bambu_model_supports_birdseye(bambu_model_from_serial(cloud_serial));
+    const char *serial=cloud ? cloud_serial : lan_serial;
     bb_liveview_t cam={0};
-    if(!serial || strcmp(s_job.lens_serial,serial))s_job.switching=false;
+    if(!serial || strcmp(s_job.lens_serial,serial) || cloud!=s_job.cloud_lens)
+        s_job.switching=false;
     else if(lv_tick_elaps(s_job.lens_poll)<300)return;
     s_job.lens_poll=lv_tick_get();
-    bool local=serial && *serial && bambu_service_liveview(serial,&cam);
-    if(!local || !cam.count){
-        if(serial && *serial && bambu_cloud_liveview(serial,&cam))local=false;
-    }
-    bool show=cam.count>=2;
+    s_job.cloud_lens=cloud;
+    bool connected=serial && *serial && (cloud ? bambu_cloud_liveview(serial,&cam)
+                                              : bambu_service_liveview(serial,&cam));
+    int target=cloud ? bambu_cloud_lens_target(&cam) : bb_next_camera(&cam);
+    s_job.displayed_target=target;
     if(s_job.switching){
-        if(local && cam.have_current && cam.current==s_job.requested_lens)
+        if(connected && cam.have_current && cam.current==s_job.requested_lens)
             s_job.switching=false;
-        else if(lv_tick_elaps(s_job.switch_tick)>=8000){
+        else if(!connected || lv_tick_elaps(s_job.switch_tick)>=8000){
             s_job.switching=false;
             ui_toast(tr("未确认镜头切换"),UI_TOAST_INFO);
         }
     }
     strlcpy(s_job.lens_serial,serial?serial:"",sizeof(s_job.lens_serial));
+    bool show=connected && cam.count>=2;
     lv_obj_set_flag(s_job.lens_btn,LV_OBJ_FLAG_HIDDEN,!show);
     if(!show)return;
     bool usable=cam.ready!=BB_CAM_ABSENT && cam.ready!=BB_CAM_RELEASED;
-    set_enabled(s_job.lens_btn,!s_job.switching && usable);
-    const char *label=s_job.switching?"切换中…":!local?"切换需局域网":
+    set_enabled(s_job.lens_btn,!s_job.switching && usable && target>=0);
+    const char *label=s_job.switching?"切换中…":
         !cam.have_current?"切换镜头":cam.current==4?"主镜头 · 切换":
         cam.current==5?"副镜头 · 切换":"切换镜头";
     update_label(lv_obj_get_child(s_job.lens_btn,0),tr(label));
@@ -171,7 +178,7 @@ static uint32_t job_update_preview(void)
             bambu_preview_close(s_job.view.img_cam);
             s_job.opened_at = lv_tick_get();
         }
-        if (visible) interval = bambu_model_camera_rtsp(cfg.model)?25:400;
+        if (visible) interval = bambu_model_camera_rtsp(cfg.model) ? 25 : 400;
         else if (state == BAMBU_CAM_CONNECTING || state == BAMBU_CAM_STREAMING) interval = 120;
     } else {
         bambu_preview_close(s_job.view.img_cam);
@@ -179,7 +186,8 @@ static uint32_t job_update_preview(void)
         strlcpy(message, status, message_size);
         configure = true;
     }
-    job_lens(lens_serial);
+    /* Cloud control does not require a LAN media address or an open stream. */
+    job_lens(serial,lens_serial);
     lv_obj_set_flag(s_job.view.btn_connect, LV_OBJ_FLAG_HIDDEN,
                     !configure || s_job.view.fullscreen);
     memset(&cfg, 0, sizeof(cfg));
@@ -235,9 +243,14 @@ static void job_refresh(void)
     const char *cover_serial = ui_bambu_media_cloud_serial();
     bambu_lan_config_t local = {0};
     bool cloud = cover_serial && *cover_serial;
-    if (!cloud && m.job_active && !m.remote && ui_bambu_copy_media_config(NULL, &local))
-        cover_serial = local.serial;
-    bambu_job_cover_maybe_fetch(s_job.job_cover, m.job_active && !m.remote,
+    /* The initial refresh runs before the preview timer. Don't start a
+     * download that the local video worker must immediately cancel. */
+    bool fetch = m.job_active && !m.remote && !ui_bambu_media_is_resolving();
+    if (fetch && ui_bambu_copy_media_config(cloud ? cover_serial : NULL, &local)) {
+        if (!cloud) cover_serial = local.serial;
+        if (bambu_model_reserves_video_heap(local.model)) fetch = false;
+    }
+    bambu_job_cover_maybe_fetch(s_job.job_cover, fetch,
                                 m.file_name, m.gcode_file, m.plate_idx, cover_serial, cloud);
     memset(&local, 0, sizeof(local));
 }
@@ -397,7 +410,8 @@ static lv_obj_t *job_create(lv_obj_t *parent, void *user_data)
     memset(&s_job, 0, sizeof(s_job));
     JobView_Create(&s_job.view, parent, on_pause, on_cancel, on_light, on_photo,
                    on_fullscreen, on_record, on_connect_camera);
-    s_job.lens_btn=ui_create_btn_bind(lv_obj_get_parent(s_job.view.img_cam),"切换镜头",
+    lv_obj_t *viewport=lv_obj_get_parent(s_job.view.img_cam);
+    s_job.lens_btn=ui_create_btn_bind(viewport,"切换镜头",
                                      LV_SIZE_CONTENT,40,UI_BTN_SUBTLE,on_switch_lens,NULL);
     lv_obj_align(s_job.lens_btn,LV_ALIGN_BOTTOM_RIGHT,-6,-6);
     lv_obj_add_flag(s_job.lens_btn,LV_OBJ_FLAG_HIDDEN);
@@ -414,6 +428,8 @@ static void job_destroy(void *user_data)
 {
     if (s_job.view.fullscreen) job_set_fullscreen(false);
     (void)user_data;
+    s_job.switching=false;
+    s_job.lens_serial[0]=0;
     bambu_scroll_pause(s_job.view.root);
     if (s_job.timer) {
         lv_timer_delete(s_job.timer);
@@ -428,6 +444,8 @@ static void job_destroy(void *user_data)
 static void job_on_pause(void *user_data)
 {
     (void)user_data;
+    s_job.switching=false;
+    s_job.lens_serial[0]=0;
     bambu_scroll_pause(s_job.view.root);
     if (s_job.timer) {
         lv_timer_pause(s_job.timer);

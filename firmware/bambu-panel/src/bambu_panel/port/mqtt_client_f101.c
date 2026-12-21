@@ -1,5 +1,6 @@
 /* Native task + TLS transport; preserves real MQTT connection/error/ACK events. */
 #include "mqtt_client.h"
+#include "bambu_model.h"
 #include "esp_tls.h"
 #include "esp_timer.h"
 #include "esp_log.h"
@@ -197,7 +198,7 @@ static void mqtt_task(void *arg)
             esp_mqtt_event_t data = {.topic = topic.lenstring.data,
                 .topic_len = topic.lenstring.len, .data = (char *)payload,
                 .data_len = payload_len, .total_data_len = payload_len, .current_data_offset = 0};
-            notify(c, MQTT_EVENT_DATA, &data);
+            if (!c->read_only || !retained) notify(c, MQTT_EVENT_DATA, &data);
             if (qos == 1) {
                 unsigned char ack[8]; int count = MQTTSerialize_ack(ack, sizeof(ack), PUBACK, 0, packet_id);
                 if (esp_tls_conn_write(c->tls, ack, count) != count) goto error;
@@ -312,16 +313,36 @@ int esp_mqtt_client_publish(esp_mqtt_client_handle_t c, const char *topic, const
     return send_request(c, topic, data, len, qos, retain, false);
 }
 
-int f101_mqtt_request_bambu_snapshot(esp_mqtt_client_handle_t c, const char *serial)
+static int send_bambu_request(esp_mqtt_client_handle_t c, const char *serial, const char *body)
 {
     static const char alphabet[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    static const char query[] =
-        "{\"pushing\":{\"sequence_id\":\"1\",\"command\":\"pushall\",\"version\":1,\"push_target\":1}}";
-    if (!c || !c->read_only || strcmp(c->host, "cn.mqtt.bambulab.com") || c->port != 8883 ||
+    if (!c || !c->read_only || c->stop || c->insecure ||
+        strcmp(c->host, "cn.mqtt.bambulab.com") || c->port != 8883 ||
         !serial || !*serial || strlen(serial) > 40 || strspn(serial, alphabet) != strlen(serial)) return -1;
     char topic[56];
     snprintf(topic, sizeof(topic), "device/%s/request", serial);
-    return send_request(c, topic, query, sizeof(query) - 1, 0, 0, false);
+    return send_request(c, topic, body, 0, 0, 0, false);
 }
+
+int f101_mqtt_request_bambu_snapshot(esp_mqtt_client_handle_t c, const char *serial)
+{
+    static const char query[] =
+        "{\"pushing\":{\"sequence_id\":\"1\",\"command\":\"pushall\",\"version\":1,\"push_target\":1}}";
+    return send_bambu_request(c, serial, query);
+}
+
+int f101_mqtt_switch_lens(esp_mqtt_client_handle_t c, const char *serial, int target, uint32_t sequence)
+{
+    if (!bambu_model_supports_birdseye(bambu_model_from_serial(serial)) ||
+        (target != 4 && target != 5)) return -1;
+    char body[160];
+    int n = snprintf(body, sizeof(body),
+        "{\"camera\":{\"command\":\"change_liveview_cam_idx\",\"sequence_id\":\"%lu\","
+        "\"camera_id\":%d,\"peer_name\":\"studio\",\"version\":1}}",
+        (unsigned long)sequence, target);
+    if (n < 0 || (size_t)n >= sizeof(body)) return -1;
+    return send_bambu_request(c, serial, body);
+}
+
 int esp_mqtt_client_subscribe(esp_mqtt_client_handle_t c, const char *topic, int qos)
 { return send_request(c, topic, NULL, 0, qos, 0, true); }

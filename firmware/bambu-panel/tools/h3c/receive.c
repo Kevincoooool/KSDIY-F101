@@ -2,7 +2,7 @@
 #include <stdbool.h>
 #include "panel_rtsp.h"
 static unsigned lens_tick;
-typedef struct {unsigned published;int64_t last;bool h3c;} bb_video_t;
+typedef struct {unsigned published;int64_t last;bool birdseye;} bb_video_t;
 typedef struct {struct {int fd;} net;} tls_t;
 typedef struct {tls_t *tls;bb_video_t *video;unsigned last_rx;panel_io *io;} r9_stream_t;
 #define MBEDTLS_ERR_SSL_WANT_READ -26880
@@ -28,14 +28,14 @@ int main(void){
  calls=0;res=3;assert(r8_rx(&s,0,4)==-80 && calls==1);
  now=10;v.last=((int64_t)UINT32_MAX-9)*1000;v.published=1;calls=0;res=0;
  assert(r8_rx(&s,0,4)==-1 && now==2990 && calls==10);
- panel_io io={0};s.io=&io;v.h3c=true;
+ panel_io io={0};s.io=&io;v.birdseye=true;
  now=10000;v.last=9500000;lens_tick=10000;s.last_rx=9900;
  assert(r8_rx(&s,0,4)==-1 && now==11200);
  now=11180;s.last_rx=11100;calls=0;res=1;
  assert(r8_rx(&s,0,4)==4 && now==11200 && s.last_rx==11200);
- v.last=11200000;res=0;v.h3c=false;
+ v.last=11200000;res=0;v.birdseye=false;
  assert(r8_rx(&s,0,4)==-1 && now==14200);
- v.h3c=true;io.allow_probe=true;
+ v.birdseye=true;io.allow_probe=true;
  now=20000;v.last=20000000;s.last_rx=now;
  assert(r8_rx(&s,0,4)==PANEL_IDLE && now==20600);
  io.allow_probe=false;

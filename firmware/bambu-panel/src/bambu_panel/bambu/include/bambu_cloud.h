@@ -74,6 +74,8 @@ bool bambu_cloud_media_credentials(const char *serial, bambu_lan_config_t *out);
 bool bambu_cloud_set_media(const bambu_lan_config_t *cfg);
 bool bambu_cloud_copy_media(bambu_lan_config_t *out);
 bool bambu_cloud_liveview(const char *serial, bb_liveview_t *out);
+int bambu_cloud_lens_target(const bb_liveview_t *cam);
+esp_err_t bambu_cloud_switch_lens(const char *serial, int target);
 void bambu_cloud_selected_snapshot(bambu_cloud_view_t *out, bambu_cloud_device_t *selected);
 void bambu_cloud_snapshot(bambu_cloud_view_t *out,
                           bambu_cloud_device_t devices[BAMBU_CLOUD_DEVICE_MAX]);

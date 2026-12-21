@@ -84,8 +84,18 @@ static void home_apply_photo(const HomeView_t *v, bambu_model_t model)
     const uint8_t *png = NULL;
     size_t len = 0;
     bambu_cover_pixels_t pixels;
-    if (!bambu_photo_for_model(model, &png, &len) ||
-        bambu_cover_png_decode(png, len, 176, &pixels) != 0) {
+    bool ok=bambu_photo_for_model(model,&png,&len);
+#ifndef KSDIY_HOST_PREVIEW
+    extern bool hd_photo_read(const uint8_t *,size_t,uint8_t *);
+    uint8_t *copy=ok?malloc(len):NULL;
+    ok=copy && hd_photo_read(png,len,copy);
+    png=copy;
+#endif
+    ok=ok && bambu_cover_png_decode(png,len,176,&pixels)==0;
+#ifndef KSDIY_HOST_PREVIEW
+    free(copy);
+#endif
+    if (!ok) {
         lv_obj_add_flag(v->img_photo, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(v->lbl_photo_ph, LV_OBJ_FLAG_HIDDEN);
         return;
@@ -315,7 +325,11 @@ static void home_refresh(void)
             lv_label_set_text(lv_obj_get_child(v->btn_pause_job, 0), tr(model.can_resume ? "继续" : "暂停"));
     }
 
-    const bool cover_active = model.job_active && !model.remote && model.serial[0] &&
+    /* The initial LAN card can be replaced by the cloud fleet. Avoid
+     * starting FTPS while the first catalog is still being assembled. */
+    const bool pending_catalog = !mode_chosen && fleet_snapshot.signed_in &&
+                                 !fleet_snapshot.catalog_revision;
+    const bool cover_active = !pending_catalog && model.job_active && !model.remote && model.serial[0] &&
                               model.file_text[0] && strcmp(model.file_text, "--") != 0;
     if (s_home.job_cover && v->img_job_cover && (cover_active || s_home.cover_active || !shown)) {
         bambu_job_cover_maybe_fetch(s_home.job_cover, cover_active, model.file_text,

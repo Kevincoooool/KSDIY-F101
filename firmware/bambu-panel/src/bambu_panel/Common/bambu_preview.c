@@ -87,7 +87,19 @@ static preview_request_t pending;
 static uint32_t completed;
 static bool stream_started;
 #include "../port/bb_rgb_slot.h"
-static uint8_t rgb_ui[BB_RGB_BYTES] __attribute__((aligned(32)));
+
+void bb_rgb_prepare(unsigned w, unsigned h)
+{
+    lv_image_dsc_t *d=&preview.descriptor;
+    if (d->data != bb_rgb_slot+8 || (d->header.w==w && d->header.h==h)) return;
+    /* The next UI tick binds the new stride. A redraw in between must
+     * never interpret the new rows with the previous lens geometry. */
+    lv_image_set_src(preview.image,NULL);
+    lv_image_cache_drop(d);
+    lv_image_header_cache_drop(d);
+    d->data=NULL;
+}
+
 static bool stream_rtsp;
 static bool stream_a1;
 static bool snapshot_pinned;
@@ -201,7 +213,7 @@ static void preview_drawn(lv_event_t *e)
         bb_stride=hdr->stride;
     }
     bb_sample=hash;bb_lit=lit;
-    previous=bb_bound;prior_pan=pan;bb_drawn++;
+    previous=bb_bound;prior_pan=pan;__atomic_add_fetch(&bb_drawn,1,__ATOMIC_RELEASE);
 }
 static void release_image(void)
 {
@@ -216,7 +228,7 @@ static void release_image(void)
         lv_image_header_cache_drop(&preview.descriptor);
     }
     /* Unbind LVGL before returning to heap-backed JPEG snapshots. */
-    if (snapshot == rgb_ui) {
+    if (snapshot == bb_rgb_slot) {
         snapshot = NULL;
         snapshot_capacity = 0;
     }
@@ -295,7 +307,7 @@ void bambu_preview_open(lv_obj_t *image, const bambu_lan_config_t *config)
     const char *wait=bb_camera_wait(&cam);
     int lens=cam.have_current && cam.count>=2?cam.current:-1;
     /* MQTT lens confirmation can race the in-band SPS change. */
-    if(same && config && config->model==BAMBU_MODEL_H3C && !wait && !preview.waiting_camera)
+    if(same && config && bambu_model_supports_birdseye(config->model) && !wait && !preview.waiting_camera)
         preview.lens=lens;
     if(same && preview.lens==lens && !!preview.waiting_camera==!!wait){
         preview.camera_poll=lv_tick_get();
@@ -402,7 +414,7 @@ static void read_frame(frame_reader_t reader, size_t limit)
 {
     size_t length = 0;
     if (!reader(snapshot, snapshot_capacity, &length, &preview.sequence)) {
-        if (length <= snapshot_capacity || length > limit || snapshot_pinned || snapshot == rgb_ui) return;
+        if (length <= snapshot_capacity || length > limit || snapshot_pinned || snapshot == bb_rgb_slot) return;
 
         const size_t step = 8192;
         size_t wanted = ((length + step - 1) / step) * step;
@@ -444,7 +456,7 @@ static void read_frame(frame_reader_t reader, size_t limit)
     preview.jpeg_length = 0;
     if (reader==bambu_camera_read_frame && length>=8 && !memcmp(snapshot,"RGB5",4)) {
         unsigned w=snapshot[4]+256u*snapshot[5],h=snapshot[6]+256u*snapshot[7];
-        if (!w || !h || w>384 || h>216 || length!=8+2*w*h) return;
+        if (!w || !h || w>BB_RGB_W || h>BB_RGB_H || length!=8+2*w*h) return;
         lv_image_dsc_t *d=&preview.descriptor;
         lv_image_cache_drop(d);
         lv_image_header_cache_drop(d);
@@ -455,7 +467,7 @@ static void read_frame(frame_reader_t reader, size_t limit)
         d->data=snapshot+8;
         ++bb_bound;
         d->data_size=length-8;
-        if(snapshot==rgb_ui && preview.config.model==BAMBU_MODEL_H3C){
+        if(snapshot==bb_rgb_slot && bambu_model_supports_birdseye(preview.config.model)){
             /* Both rotated pages must pick up the complete new camera canvas. */
             extern void sunxifb_canvas_changed(const lv_area_t *) __attribute__((weak));
             if(sunxifb_canvas_changed)sunxifb_canvas_changed(NULL);
@@ -579,11 +591,11 @@ bool bambu_preview_update(lv_obj_t *image, bambu_cam_state_t *state,
         strlcpy(message, "摄像头连接失败", message_size);
     }
     if (started && *state == BAMBU_CAM_STREAMING) {
-        if (rtsp && snapshot != rgb_ui) {
+        if (rtsp && snapshot != bb_rgb_slot) {
             if (snapshot_pinned || preview.descriptor.data) return false;
             free(snapshot);
-            snapshot = rgb_ui;
-            snapshot_capacity = sizeof(rgb_ui);
+            snapshot = bb_rgb_slot;
+            snapshot_capacity = BB_RGB_BYTES;
         }
         if (a1 && !snapshot_pinned) {
             free(snapshot);

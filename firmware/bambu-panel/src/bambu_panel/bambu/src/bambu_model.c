@@ -170,13 +170,16 @@ static bool model_token(const char *s, const char *token)
 
 bambu_model_t bambu_model_from_serial(const char *serial)
 {
-    if (!serial || strlen(serial) != 15) return BAMBU_MODEL_OTHER;
+    if (!serial) return BAMBU_MODEL_OTHER;
+    size_t len = strlen(serial);
+    if (len != 15 && len != 18) return BAMBU_MODEL_OTHER;
     for (const char *p = serial; *p; ++p)
         if (!isalnum((unsigned char)*p)) return BAMBU_MODEL_OTHER;
-    if (!strncasecmp(serial, "22E", 3)) return BAMBU_MODEL_P2S;
-    if (!strncasecmp(serial, "20P", 3)) return BAMBU_MODEL_X2D;
     if (!strncmp(serial, "331", 3)) return BAMBU_MODEL_P3C;
     if (!strncasecmp(serial, "32X", 3)) return BAMBU_MODEL_H3C;
+    if (len != 15) return BAMBU_MODEL_OTHER;
+    if (!strncasecmp(serial, "22E", 3)) return BAMBU_MODEL_P2S;
+    if (!strncasecmp(serial, "20P", 3)) return BAMBU_MODEL_X2D;
     return BAMBU_MODEL_OTHER;
 }
 

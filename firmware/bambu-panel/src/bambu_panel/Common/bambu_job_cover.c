@@ -65,11 +65,34 @@ static uint32_t s_next_cover_id;
  * released the connection, even when its page has already gone away. */
 static cover_req_t *s_cover_request;
 static bool s_cover_standby;
+static bool s_video_reserved;
+
+bool bambu_job_cover_reserve_video(void)
+{
+    taskENTER_CRITICAL();
+    s_video_reserved = true;
+    if (s_cover_request) s_cover_request->cancelled = true;
+    bool ready = !s_cover_request;
+    taskEXIT_CRITICAL();
+    return ready;
+}
+
+void bambu_job_cover_release_video(void)
+{
+    taskENTER_CRITICAL();
+    s_video_reserved = false;
+    taskEXIT_CRITICAL();
+}
+
+static bool cover_available_locked(void)
+{
+    return !s_cover_standby && !s_video_reserved && !s_cover_request;
+}
 
 static bool cover_download_available(void)
 {
     taskENTER_CRITICAL();
-    bool available = !s_cover_standby && !s_cover_request;
+    bool available = cover_available_locked();
     taskEXIT_CRITICAL();
     return available;
 }
@@ -425,7 +448,7 @@ void bambu_job_cover_maybe_fetch(bambu_job_cover_t *c, bool job_active,
     snprintf(req->task_name, sizeof(req->task_name), "%s", task_name);
     snprintf(req->gcode_file, sizeof(req->gcode_file), "%s", gcode);
     taskENTER_CRITICAL();
-    bool start = !s_cover_standby && !s_cover_request;
+    bool start = cover_available_locked();
     if (start) s_cover_request = req;
     taskEXIT_CRITICAL();
     if (!start) {
